@@ -1,0 +1,45 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Runtime and local state
+data/
+runtime/
+state/
+logs/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.pid
+*.lock
+
+# Agent runtime
+.agent-cache/
+.agent-runtime/
+worktrees/
+.checkpoints/
+.tmp/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
