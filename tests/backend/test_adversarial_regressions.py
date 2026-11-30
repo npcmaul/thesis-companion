@@ -635,3 +635,42 @@ def test_m3_ieee_dafpus_endpoint_respects_timeline_order() -> None:
 
     dafpus = client.get(f"/api/v1/workspaces/{ws.id}/dafpus", headers=headers).json()
     assert [i["cite_key"] for i in dafpus["cited_items"]] == ["zeta2024", "alpha2023"]
+
+    # Excluded timeline .tex draft (include_in_latex=False) must NOT be scanned into Dafpus
+    f_draft = client.post(
+        f"/api/v1/workspaces/{ws.id}/commands",
+        json={
+            "command_id": "fdraft",
+            "workspace_id": ws.id,
+            "actor": "human",
+            "session_id": "s1",
+            "declared_mode": "auto_pilot",
+            "declared_groups": ["files.write"],
+            "command": "fs.create",
+            "payload": {"path": "notes/scratch.tex", "content": r"\cite{scratch_ghost}"},
+            "rationale": "scratch",
+        },
+        headers=headers,
+    ).json()["data"]["file_id"]
+    client.post(
+        f"/api/v1/workspaces/{ws.id}/commands",
+        json={
+            "command_id": "tdraft",
+            "workspace_id": ws.id,
+            "actor": "human",
+            "session_id": "s1",
+            "declared_mode": "auto_pilot",
+            "declared_groups": ["timeline.write"],
+            "command": "timeline.add",
+            "payload": {
+                "title": "Scratch Notes",
+                "linked_file_id": f_draft,
+                "kind": "notes",
+                "include_in_latex": False,
+            },
+            "rationale": "excluded note",
+        },
+        headers=headers,
+    )
+    dafpus2 = client.get(f"/api/v1/workspaces/{ws.id}/dafpus", headers=headers).json()
+    assert "scratch_ghost" not in dafpus2["missing_keys"]

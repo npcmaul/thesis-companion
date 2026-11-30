@@ -42,7 +42,8 @@ class EventHub:
 
         for loop, queue in targets:
             if not loop.is_closed():
-                loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, event)
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_enqueue_drop_oldest, queue, event)
 
     def history(self, workspace_id: str) -> list[AgUiEvent]:
         with self._lock:

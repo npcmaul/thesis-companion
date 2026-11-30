@@ -70,7 +70,10 @@ def _ordered_tex_contents(ws: WorkspaceState) -> list[str]:
     contents: list[str] = []
 
     for item in sorted(ws.timeline, key=lambda t: (t.position, t.id)):
-        if not item.include_in_latex or item.linked_file_id is None:
+        if item.linked_file_id is None:
+            continue
+        if not item.include_in_latex:
+            seen_ids.add(item.linked_file_id)
             continue
         file_obj = ws.files.get(item.linked_file_id)
         if file_obj is None:
