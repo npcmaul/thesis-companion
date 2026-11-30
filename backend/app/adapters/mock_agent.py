@@ -69,8 +69,12 @@ class DeterministicMockAgent:
 
         envelopes: list[CommandEnvelope]
         if scenario == "demo_edit_and_theme":
-            envelopes = [
-                CommandEnvelope(
+            existing_intro = next(
+                (f for f in ws.files.values() if f.path == "chapters/01_intro.tex"),
+                None,
+            )
+            if existing_intro is None:
+                file_cmd = CommandEnvelope(
                     command_id=f"mock_{uuid4().hex[:8]}",
                     workspace_id=workspace_id,
                     actor="agent",
@@ -83,7 +87,25 @@ class DeterministicMockAgent:
                         "content": "\\section{Pendahuluan}\nDraft awal tesis.",
                     },
                     rationale="Create initial introduction chapter draft",
-                ),
+                )
+            else:
+                file_cmd = CommandEnvelope(
+                    command_id=f"mock_{uuid4().hex[:8]}",
+                    workspace_id=workspace_id,
+                    actor="agent",
+                    session_id=session_id,
+                    declared_mode=ws.permission_mode,
+                    declared_groups=[CapabilityGroup.FILES_WRITE],
+                    command="files.edit",
+                    payload={
+                        "file_id": existing_intro.id,
+                        "content": "\\section{Pendahuluan}\nDraft tesis diperbarui.",
+                    },
+                    rationale="Update introduction chapter draft",
+                )
+
+            envelopes = [
+                file_cmd,
                 CommandEnvelope(
                     command_id=f"mock_{uuid4().hex[:8]}",
                     workspace_id=workspace_id,
@@ -138,13 +160,27 @@ class DeterministicMockAgent:
 
         results: list[CommandResult] = []
         waiting_approval = False
-        for env in envelopes:
-            self._emit_companion_state(workspace_id, CompanionState.EXECUTING, env.command)
-            res = self._bus.execute(user_id=user_id, envelope=env)
-            results.append(res)
-            if res.decision == CommandDecision.PENDING_APPROVAL:
-                waiting_approval = True
+        errored = False
+        try:
+            for env in envelopes:
+                self._emit_companion_state(workspace_id, CompanionState.EXECUTING, env.command)
+                res = self._bus.execute(user_id=user_id, envelope=env)
+                results.append(res)
+                if res.decision == CommandDecision.PENDING_APPROVAL:
+                    waiting_approval = True
+        except Exception:
+            errored = True
+            raise
+        finally:
+            if errored:
+                final_state = CompanionState.IDLE
+                detail = "aborted"
+            elif waiting_approval:
+                final_state = CompanionState.WAITING_APPROVAL
+                detail = f"completed={len(results)}"
+            else:
+                final_state = CompanionState.DONE
+                detail = f"completed={len(results)}"
+            self._emit_companion_state(workspace_id, final_state, detail)
 
-        final_state = CompanionState.WAITING_APPROVAL if waiting_approval else CompanionState.DONE
-        self._emit_companion_state(workspace_id, final_state, f"completed={len(results)}")
         return results

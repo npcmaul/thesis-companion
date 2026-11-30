@@ -14,14 +14,38 @@ _CITE_COMMAND_RE = re.compile(
 )
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_UNICODE_NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
+_SAFE_CITE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _WHITESPACE_RE = re.compile(r"\s+")
+
+_BIBTEX_ESCAPE_MAP: dict[str, str] = {
+    "\\": r"\textbackslash{}",
+    "{": r"\{",
+    "}": r"\}",
+    "%": r"\%",
+    "#": r"\#",
+    "&": r"\&",
+    "$": r"\$",
+    "_": r"\_",
+    "^": r"\^{}",
+    "~": r"\~{}",
+}
 
 
 def _strip_latex_comment(line: str) -> str:
-    """Remove unescaped '%' comments from a single LaTeX line."""
+    """Remove unescaped '%' comments from a single LaTeX line.
+
+    A '%' is escaped if and only if preceded by an odd number of consecutive backslashes.
+    """
     for idx, ch in enumerate(line):
-        if ch == "%" and (idx == 0 or line[idx - 1] != "\\"):
-            return line[:idx]
+        if ch == "%":
+            backslashes = 0
+            pos = idx - 1
+            while pos >= 0 and line[pos] == "\\":
+                backslashes += 1
+                pos -= 1
+            if backslashes % 2 == 0:
+                return line[:idx]
     return line
 
 
@@ -51,6 +75,11 @@ def _ascii_slug(text: str) -> str:
     return _NON_ALNUM_RE.sub("", ascii_only)
 
 
+def _unicode_signature(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return _UNICODE_NON_WORD_RE.sub("", normalized)
+
+
 def _normalize_doi(doi: str | None) -> str | None:
     if doi is None:
         return None
@@ -60,38 +89,69 @@ def _normalize_doi(doi: str | None) -> str | None:
     return _DOI_PREFIX_RE.sub("", stripped).strip().lower()
 
 
-def _first_author_surname(authors: list[str]) -> str:
+def _normalize_url(url: str | None) -> str | None:
+    if url is None:
+        return None
+    # Reject/strip CR/LF injection lines after whitespace splitting; keep first clean URL token
+    first_line = url.splitlines()[0] if url.splitlines() else ""
+    cleaned = _collapse_ws(first_line)
+    return cleaned or None
+
+
+def _first_author_surname_raw(authors: list[str]) -> str:
     if not authors:
-        return "anon"
+        return ""
     first = _collapse_ws(authors[0])
     if not first:
-        return "anon"
-    surname = first.split(",", 1)[0].strip() if "," in first else first.split()[-1]
-    slug = _ascii_slug(surname)
+        return ""
+    return first.split(",", 1)[0].strip() if "," in first else first.split()[-1]
+
+
+def _first_author_surname(authors: list[str]) -> str:
+    raw = _first_author_surname_raw(authors)
+    slug = _ascii_slug(raw)
     return slug or "anon"
 
 
 def _collision_suffix(index: int) -> str:
-    """Return '' for index 0, 'b' for 1, 'c' for 2, ..., 'z' for 25, then 'aa', 'ab', ..."""
+    """Return '' for 0, 'b'..'z' for 1..25, 'aa'..'az','ba'..'zz',... for >=26."""
     if index == 0:
         return ""
     if index <= 25:
         return chr(ord("a") + index)
     n = index - 26
+    # Standard 2+ letter base-26 sequence starting at 'aa'
+    length = 2
+    block = 26**length
+    while n >= block:
+        n -= block
+        length += 1
+        block = 26**length
     chars: list[str] = []
-    while True:
+    for _ in range(length):
         chars.append(chr(ord("a") + (n % 26)))
-        n = n // 26 - 1
-        if n < 0:
-            break
-    return "a" + "".join(reversed(chars))
+        n //= 26
+    return "".join(reversed(chars))
+
+
+def _escape_bibtex_value(value: str) -> str:
+    collapsed = _collapse_ws(value)
+    return "".join(_BIBTEX_ESCAPE_MAP.get(ch, ch) for ch in collapsed)
+
+
+def _sanitize_bibtex_raw_identifier(value: str) -> str:
+    """Sanitize DOI/URL fields against BibTeX brace/comment breakout."""
+    cleaned = _collapse_ws(value)
+    for bad in ("{", "}", "%", "\\"):
+        cleaned = cleaned.replace(bad, "")
+    return cleaned
 
 
 def normalize_and_deduplicate_library(items: list[LibraryItem]) -> list[LibraryItem]:
-    """Clean metadata, deduplicate by DOI or (title, surname, year), and assign unique cite keys."""
+    """Clean metadata, deduplicate order-independently, and assign unique cite keys."""
     deduped: list[LibraryItem] = []
-    seen_dois: set[str] = set()
-    seen_signatures: set[tuple[str, str, int | None]] = set()
+    doi_to_index: dict[str, int] = {}
+    sig_to_index: dict[tuple[str, str, int | None], int] = {}
     used_keys: set[str] = set()
 
     for raw in items:
@@ -99,24 +159,37 @@ def normalize_and_deduplicate_library(items: list[LibraryItem]) -> list[LibraryI
         clean_authors = [_collapse_ws(a) for a in raw.authors if _collapse_ws(a)]
         clean_venue = _collapse_ws(raw.venue)
         norm_doi = _normalize_doi(raw.doi)
-        surname = _first_author_surname(clean_authors)
-        title_sig = _ascii_slug(clean_title)
-        signature = (title_sig, surname, raw.year)
+        norm_url = _normalize_url(raw.url)
 
-        if norm_doi is not None:
-            if norm_doi in seen_dois:
-                continue
-            seen_dois.add(norm_doi)
-        elif signature in seen_signatures:
+        surname_ascii = _first_author_surname(clean_authors)
+        surname_sig = _unicode_signature(_first_author_surname_raw(clean_authors)) or "anon"
+        title_sig = _unicode_signature(clean_title)
+        signature = (title_sig, surname_sig, raw.year)
+
+        existing_idx: int | None = None
+        if norm_doi is not None and norm_doi in doi_to_index:
+            existing_idx = doi_to_index[norm_doi]
+        elif signature in sig_to_index:
+            existing_idx = sig_to_index[signature]
+
+        if existing_idx is not None:
+            # Enrich earlier non-DOI record if a matching DOI record arrives later
+            prev = deduped[existing_idx]
+            if prev.doi is None and norm_doi is not None:
+                deduped[existing_idx] = prev.model_copy(update={"doi": norm_doi})
+                doi_to_index[norm_doi] = existing_idx
             continue
-        seen_signatures.add(signature)
 
-        preferred = _ascii_slug(raw.cite_key) if raw.cite_key.strip() else ""
-        if preferred:
-            base_key = preferred
+        raw_key = raw.cite_key.strip()
+        if raw_key and _SAFE_CITE_KEY_RE.match(raw_key):
+            base_key = raw_key
         else:
-            year_part = str(raw.year) if raw.year is not None else "nd"
-            base_key = f"{surname}{year_part}"
+            preferred = _ascii_slug(raw_key) if raw_key else ""
+            if preferred:
+                base_key = preferred
+            else:
+                year_part = str(raw.year) if raw.year is not None else "nd"
+                base_key = f"{surname_ascii}{year_part}"
 
         suffix_idx = 0
         candidate = base_key
@@ -125,10 +198,16 @@ def normalize_and_deduplicate_library(items: list[LibraryItem]) -> list[LibraryI
             candidate = f"{base_key}{_collision_suffix(suffix_idx)}"
         used_keys.add(candidate)
 
+        idx = len(deduped)
+        if norm_doi is not None:
+            doi_to_index[norm_doi] = idx
+        sig_to_index[signature] = idx
+
         deduped.append(
             raw.model_copy(
                 update={
                     "doi": norm_doi,
+                    "url": norm_url,
                     "cite_key": candidate,
                     "title": clean_title,
                     "authors": clean_authors,
@@ -141,26 +220,35 @@ def normalize_and_deduplicate_library(items: list[LibraryItem]) -> list[LibraryI
 
 
 def _format_bibtex_entry(item: LibraryItem) -> str:
-    authors = " and ".join(item.authors) if item.authors else "Anonymous"
+    escaped_authors = (
+        " and ".join(_escape_bibtex_value(a) for a in item.authors)
+        if item.authors
+        else "Anonymous"
+    )
     lines = [
         f"@{item.entry_type}{{{item.cite_key},",
-        f"  author = {{{authors}}},",
-        f"  title = {{{item.title}}},",
+        f"  author = {{{escaped_authors}}},",
+        f"  title = {{{_escape_bibtex_value(item.title)}}},",
     ]
     if item.year is not None:
         lines.append(f"  year = {{{item.year}}},")
     if item.venue:
-        lines.append(f"  journal = {{{item.venue}}},")
+        lines.append(f"  journal = {{{_escape_bibtex_value(item.venue)}}},")
     if item.doi:
-        lines.append(f"  doi = {{{item.doi}}},")
+        lines.append(f"  doi = {{{_sanitize_bibtex_raw_identifier(item.doi)}}},")
     if item.url:
-        lines.append(f"  url = {{{item.url}}},")
+        lines.append(f"  url = {{{_sanitize_bibtex_raw_identifier(item.url)}}},")
     lines.append("}")
     return "\n".join(lines)
 
 
 def _format_apa_author(name: str) -> str:
-    parts = name.split()
+    cleaned = _collapse_ws(name)
+    if "," in cleaned:
+        surname, given = (part.strip() for part in cleaned.split(",", 1))
+        initials = " ".join(f"{p[0].upper()}." for p in given.split() if p)
+        return f"{surname}, {initials}" if initials else surname
+    parts = cleaned.split()
     if len(parts) == 1:
         return parts[0]
     surname = parts[-1]
@@ -185,7 +273,6 @@ def _format_entry_line(item: LibraryItem, style: CitationStyle, index: int) -> s
         authors = ", ".join(_format_apa_author(a) for a in item.authors) or "Anonymous"
         return f"{authors} ({year_str}) '{item.title}',{venue_part}{doi_part}".strip()
 
-    # APA7 default (and custom_csl fallback)
     authors = ", ".join(_format_apa_author(a) for a in item.authors) or "Anonymous"
     return f"{authors} ({year_str}). {item.title}.{venue_part}{doi_part}".strip()
 

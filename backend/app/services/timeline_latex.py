@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from uuid import uuid4
 
 from backend.app.domain.models import (
     TimelineItem,
@@ -32,9 +33,12 @@ def _latex_include_target(file_obj: WorkspaceFile) -> str:
     safe_path = validate_relative_path(file_obj.path)
     if not _SAFE_LATEX_TARGET_RE.match(safe_path):
         raise ValueError(f"Unsafe LaTeX include path rejected: {safe_path!r}.")
-    if safe_path.endswith(".tex"):
-        return safe_path[:-4]
-    return safe_path
+    if safe_path.lower() == "main.tex":
+        raise ValueError("Cannot include root 'main.tex' recursively in timeline.")
+    target = safe_path[:-4] if safe_path.lower().endswith(".tex") else safe_path
+    if not target or target.endswith("/"):
+        raise ValueError(f"LaTeX include target has empty filename stem: {safe_path!r}.")
+    return target
 
 
 def _is_latex_manuscript(item: TimelineItem, file_obj: WorkspaceFile | None) -> bool:
@@ -83,8 +87,10 @@ def render_partial_includeonly(
 def sync_main_tex(ws: WorkspaceState) -> tuple[WorkspaceState, str]:
     """Synchronize root main.tex with current Vertical Timeline LaTeX \\include{} blocks."""
     includes = render_timeline_inputs(ws.timeline, ws.files)
-    block = f"{_BEGIN_MARKER}\n{includes}\n{_END_MARKER}" if includes else (
-        f"{_BEGIN_MARKER}\n{_END_MARKER}"
+    block = (
+        f"{_BEGIN_MARKER}\n{includes}\n{_END_MARKER}"
+        if includes
+        else f"{_BEGIN_MARKER}\n{_END_MARKER}"
     )
 
     existing_main: WorkspaceFile | None = None
@@ -100,18 +106,27 @@ def sync_main_tex(ws: WorkspaceState) -> tuple[WorkspaceState, str]:
             f"{block}\n"
             "\\end{document}\n"
         )
+        main_id = "file_main_tex"
+        if main_id in ws.files:
+            main_id = f"file_main_{uuid4().hex[:8]}"
         main_file = WorkspaceFile(
-            id="file_main_tex",
+            id=main_id,
             path="main.tex",
             format_ext=".tex",
             content=content,
         )
     else:
         old = existing_main.content
-        if _BEGIN_MARKER in old and _END_MARKER in old:
-            start_idx = old.index(_BEGIN_MARKER)
-            end_idx = old.index(_END_MARKER) + len(_END_MARKER)
-            content = f"{old[:start_idx]}{block}{old[end_idx:]}"
+        start_idx = old.find(_BEGIN_MARKER)
+        end_idx = old.find(_END_MARKER)
+        if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+            end_pos = end_idx + len(_END_MARKER)
+            content = f"{old[:start_idx]}{block}{old[end_pos:]}"
+        elif "\\end{document}" in old:
+            doc_end = old.rfind("\\end{document}")
+            prefix = old[:doc_end].rstrip()
+            suffix = old[doc_end:]
+            content = f"{prefix}\n{block}\n{suffix}"
         else:
             content = f"{old.rstrip()}\n{block}\n"
         main_file = existing_main.model_copy(update={"content": content})

@@ -4,23 +4,46 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ALLOWED_BIBTEX_ENTRY_TYPES: frozenset[str] = frozenset(
+    {
+        "article",
+        "book",
+        "booklet",
+        "conference",
+        "inbook",
+        "incollection",
+        "inproceedings",
+        "manual",
+        "mastersthesis",
+        "misc",
+        "phdthesis",
+        "proceedings",
+        "techreport",
+        "unpublished",
+    }
+)
 
 
 class InvalidPathError(ValueError):
     """Raised when a workspace-relative file path violates path safety invariants."""
 
 
+class ResourceNotFoundError(LookupError):
+    """Raised when a referenced file, timeline block, or library entry does not exist."""
+
+
 def validate_relative_path(raw_path: str) -> str:
     """Validate and normalize a workspace-relative POSIX file path.
 
-    Rejects empty paths, leading/trailing slashes, backslashes, null bytes,
-    empty path segments, `.`, and `..` traversal segments.
+    Rejects empty paths, control characters, Windows drive prefixes, backslashes,
+    leading/trailing slashes, empty path segments, `.`, and `..` traversal segments.
     """
     if not isinstance(raw_path, str):
         raise InvalidPathError("Path must be a string.")
-    if "\x00" in raw_path:
-        raise InvalidPathError("Path contains null byte.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
+        raise InvalidPathError("Path contains forbidden control character.")
     if "\\" in raw_path:
         raise InvalidPathError("Backslashes are forbidden in workspace paths.")
     stripped = raw_path.strip()
@@ -30,6 +53,8 @@ def validate_relative_path(raw_path: str) -> str:
         raise InvalidPathError("Path must be relative with no leading or trailing slash.")
 
     segments = raw_path.split("/")
+    if ":" in segments[0]:
+        raise InvalidPathError("Drive prefixes or colons in root segment are forbidden.")
     for segment in segments:
         if not segment:
             raise InvalidPathError("Path must not contain empty segments.")
@@ -159,6 +184,14 @@ class LibraryItem(BaseModel):
     def _validate_non_blank(cls, value: str) -> str:
         return _non_blank(value, "library field")
 
+    @field_validator("entry_type")
+    @classmethod
+    def _validate_entry_type(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in ALLOWED_BIBTEX_ENTRY_TYPES:
+            raise ValueError(f"Unsupported BibTeX entry_type: {value!r}.")
+        return normalized
+
 
 class WorkspaceState(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -188,6 +221,7 @@ class Checkpoint(BaseModel):
     id: str
     workspace_id: str
     command_id: str
+    capability_group: CapabilityGroup | None = None
     created_at: datetime = Field(default_factory=_utc_now)
     snapshot: WorkspaceState
 
@@ -223,6 +257,12 @@ class PendingApproval(BaseModel):
     diff_preview: dict[str, Any] = Field(default_factory=dict)
     status: Literal["pending", "approved", "rejected"] = "pending"
     created_at: datetime = Field(default_factory=_utc_now)
+
+    @model_validator(mode="after")
+    def _validate_workspace_binding(self) -> PendingApproval:
+        if self.envelope.workspace_id != self.workspace_id:
+            raise ValueError("PendingApproval envelope.workspace_id must match workspace_id.")
+        return self
 
 
 class AuditEntry(BaseModel):
@@ -271,3 +311,10 @@ class AgUiEvent(BaseModel):
     ]
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=_utc_now)
+
+    @field_validator("event_id")
+    @classmethod
+    def _validate_event_id(cls, value: str) -> str:
+        if not value.strip() or "\r" in value or "\n" in value:
+            raise ValueError("event_id must be non-empty without CR/LF characters.")
+        return value

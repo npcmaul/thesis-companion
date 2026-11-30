@@ -22,10 +22,15 @@ from backend.app.domain.models import (
     CommandResult,
     InvalidPathError,
     PermissionMode,
+    ResourceNotFoundError,
     WorkspaceState,
 )
 from backend.app.services.auto_dafpus import DafpusBuildResult, build_strict_cited_dafpus
-from backend.app.services.command_bus import ApprovalStateError, CommandBus
+from backend.app.services.command_bus import (
+    ApprovalStateError,
+    CommandBus,
+    ReadOnlyWorkspaceError,
+)
 from backend.app.services.event_hub import EventHub
 
 
@@ -59,6 +64,33 @@ def _require_user_id(
 UserIdDep = Annotated[str, Depends(_require_user_id)]
 
 
+def _ordered_tex_contents(ws: WorkspaceState) -> list[str]:
+    """Collect manuscript .tex contents in Vertical Timeline order, then remaining .tex files."""
+    seen_ids: set[str] = set()
+    contents: list[str] = []
+
+    for item in sorted(ws.timeline, key=lambda t: (t.position, t.id)):
+        if not item.include_in_latex or item.linked_file_id is None:
+            continue
+        file_obj = ws.files.get(item.linked_file_id)
+        if file_obj is None:
+            continue
+        if file_obj.format_ext.lower() == ".tex" or file_obj.path.lower().endswith(".tex"):
+            contents.append(file_obj.content)
+            seen_ids.add(file_obj.id)
+
+    for file_obj in sorted(ws.files.values(), key=lambda f: f.path):
+        if file_obj.id in seen_ids:
+            continue
+        if file_obj.path.lower() == "main.tex":
+            continue
+        if file_obj.format_ext.lower() == ".tex" or file_obj.path.lower().endswith(".tex"):
+            contents.append(file_obj.content)
+            seen_ids.add(file_obj.id)
+
+    return contents
+
+
 def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
     repository: WorkspaceRepository = repo or InMemoryWorkspaceRepository()
     event_hub = EventHub()
@@ -74,6 +106,13 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
     async def _handle_tenant_error(_request: Request, exc: TenantAccessError) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": str(exc)})
 
+    @app.exception_handler(ReadOnlyWorkspaceError)
+    async def _handle_readonly_error(
+        _request: Request,
+        exc: ReadOnlyWorkspaceError,
+    ) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+
     @app.exception_handler(ApprovalStateError)
     async def _handle_approval_error(_request: Request, exc: ApprovalStateError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
@@ -86,8 +125,11 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
     async def _handle_cp_error(_request: Request, exc: CheckpointNotFoundError) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
-    @app.exception_handler(KeyError)
-    async def _handle_key_error(_request: Request, exc: KeyError) -> JSONResponse:
+    @app.exception_handler(ResourceNotFoundError)
+    async def _handle_resource_error(
+        _request: Request,
+        exc: ResourceNotFoundError,
+    ) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": str(exc)})
 
     @app.exception_handler(ValueError)
@@ -162,11 +204,7 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
         style: Annotated[CitationStyle | None, Query()] = None,
     ) -> DafpusBuildResult:
         ws = repository.get_workspace(user_id, workspace_id)
-        tex_contents = [
-            f.content
-            for f in sorted(ws.files.values(), key=lambda item: item.path)
-            if f.format_ext.lower() == ".tex" or f.path.lower().endswith(".tex")
-        ]
+        tex_contents = _ordered_tex_contents(ws)
         effective_style = style or ws.citation_style
         return build_strict_cited_dafpus(ws.library, tex_contents, style=effective_style)
 
@@ -197,16 +235,14 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
             event_type="STATE_SNAPSHOT",
             payload={"workspace": ws.model_dump(mode="json")},
         )
-        past_events = event_hub.history(workspace_id)
 
         async def _generator() -> AsyncIterator[str]:
             yield event_hub.format_sse(snapshot_event)
-            for ev in past_events:
+            async for ev in event_hub.stream_from_snapshot(
+                workspace_id,
+                replay_only=replay_only,
+            ):
                 yield event_hub.format_sse(ev)
-            if replay_only:
-                return
-            async for live_event in event_hub.subscribe(workspace_id):
-                yield event_hub.format_sse(live_event)
 
         return StreamingResponse(_generator(), media_type="text/event-stream")
 
