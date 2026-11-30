@@ -20,9 +20,13 @@ from backend.app.domain.models import (
     WorkspaceFile,
     WorkspaceState,
     validate_relative_path,
-    validate_unique_ids,
 )
 from backend.app.domain.policy import PolicyGate, PolicyVerdict
+from backend.app.services.timeline_latex import (
+    render_partial_includeonly,
+    sync_main_tex,
+    validate_reorder_ids,
+)
 
 __all__ = ["ApprovalStateError", "CommandBus", "InvalidPathError", "compute_json_patch"]
 
@@ -143,12 +147,7 @@ class CommandBus:
             ordered_ids = payload.get("ordered_ids")
             if not isinstance(ordered_ids, list):
                 raise ValueError("timeline.reorder requires list 'ordered_ids'.")
-            cleaned = validate_unique_ids(ordered_ids)
-            existing = [item.id for item in ws.timeline]
-            if set(cleaned) != set(existing) or len(cleaned) != len(existing):
-                raise ValueError(
-                    "timeline.reorder 'ordered_ids' must be an exact permutation of existing items."
-                )
+            validate_reorder_ids([item.id for item in ws.timeline], ordered_ids)
 
     def _build_diff_preview(
         self,
@@ -542,9 +541,9 @@ class CommandBus:
                 kind=p.get("kind", "manuscript"),
                 include_in_latex=bool(p.get("include_in_latex", True)),
             )
-            return ws.model_copy(update={"timeline": [*ws.timeline, new_item]}), {
-                "item_id": item_id
-            }
+            next_ws = ws.model_copy(update={"timeline": [*ws.timeline, new_item]})
+            synced_ws, includes = sync_main_tex(next_ws)
+            return synced_ws, {"item_id": item_id, "latex_includes": includes}
         if cmd == "timeline.rename":
             item_id = str(p["item_id"])
             new_title = str(p["title"])
@@ -560,15 +559,18 @@ class CommandBus:
                 raise KeyError(f"Timeline item {item_id!r} not found.")
             return ws.model_copy(update={"timeline": updated_items}), {"item_id": item_id}
         if cmd == "timeline.reorder":
-            ordered_ids = validate_unique_ids(list(p["ordered_ids"]))
+            ordered_ids = validate_reorder_ids(
+                [item.id for item in ws.timeline],
+                list(p["ordered_ids"]),
+            )
             by_id = {item.id: item for item in ws.timeline}
-            if set(ordered_ids) != set(by_id.keys()):
-                raise ValueError("ordered_ids must match existing timeline items exactly.")
             reordered = [
                 by_id[tid].model_copy(update={"position": idx})
                 for idx, tid in enumerate(ordered_ids)
             ]
-            return ws.model_copy(update={"timeline": reordered}), {"ordered_ids": ordered_ids}
+            next_ws = ws.model_copy(update={"timeline": reordered})
+            synced_ws, includes = sync_main_tex(next_ws)
+            return synced_ws, {"ordered_ids": ordered_ids, "latex_includes": includes}
 
         # --- ui.theme_settings ---
         if cmd == "theme.set":
@@ -589,9 +591,17 @@ class CommandBus:
             return ws.model_copy(update={"ui_layout": merged}), {"ui_layout": merged}
 
         # --- compiler.run ---
-        if cmd in {"compiler.build_partial", "compiler.build_full"}:
-            target = str(p.get("target_item_id", "all"))
-            log_line = f"[{cmd}] deterministic dry-run target={target}"
+        if cmd == "compiler.build_partial":
+            target = str(p["target_item_id"])
+            includeonly = render_partial_includeonly(target, ws.timeline, ws.files)
+            log_line = f"[{cmd}] deterministic dry-run {includeonly}"
+            return ws.model_copy(update={"compiler_logs": [*ws.compiler_logs, log_line]}), {
+                "status": "ok",
+                "includeonly": includeonly,
+                "log": log_line,
+            }
+        if cmd == "compiler.build_full":
+            log_line = f"[{cmd}] deterministic dry-run target=all"
             return ws.model_copy(update={"compiler_logs": [*ws.compiler_logs, log_line]}), {
                 "status": "ok",
                 "log": log_line,
@@ -612,7 +622,9 @@ class CommandBus:
             reindexed = [
                 item.model_copy(update={"position": idx}) for idx, item in enumerate(remaining)
             ]
-            return ws.model_copy(update={"timeline": reindexed}), {"removed_item_id": item_id}
+            next_ws = ws.model_copy(update={"timeline": reindexed})
+            synced_ws, includes = sync_main_tex(next_ws)
+            return synced_ws, {"removed_item_id": item_id, "latex_includes": includes}
         if cmd == "library.remove":
             lib_id = str(p["library_item_id"])
             remaining_lib = [item for item in ws.library if item.id != lib_id]
