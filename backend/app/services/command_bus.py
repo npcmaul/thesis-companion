@@ -22,6 +22,7 @@ from backend.app.domain.models import (
     validate_relative_path,
 )
 from backend.app.domain.policy import PolicyGate, PolicyVerdict
+from backend.app.services.auto_dafpus import normalize_and_deduplicate_library
 from backend.app.services.timeline_latex import (
     render_partial_includeonly,
     sync_main_tex,
@@ -526,7 +527,11 @@ class CommandBus:
                 "path": new_path,
             }
         if cmd == "bib.normalize":
-            return ws, {"normalized_count": len(ws.library)}
+            cleaned = normalize_and_deduplicate_library(ws.library)
+            return ws.model_copy(update={"library": cleaned}), {
+                "normalized_count": len(cleaned),
+                "cite_keys": [item.cite_key for item in cleaned],
+            }
 
         # --- timeline.write ---
         if cmd == "timeline.add":
