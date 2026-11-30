@@ -27,6 +27,7 @@ COMMAND_CAPABILITY_MAP: dict[str, CapabilityGroup] = {
     "files.edit": CapabilityGroup.FILES_WRITE,
     "fs.rename": CapabilityGroup.FILES_WRITE,
     "bib.normalize": CapabilityGroup.FILES_WRITE,
+    "library.add": CapabilityGroup.FILES_WRITE,
     # timeline.write
     "timeline.add": CapabilityGroup.TIMELINE_WRITE,
     "timeline.rename": CapabilityGroup.TIMELINE_WRITE,

@@ -14,6 +14,7 @@ from backend.app.domain.models import (
     CommandEnvelope,
     CommandResult,
     InvalidPathError,
+    LibraryItem,
     PendingApproval,
     PermissionMode,
     ResourceNotFoundError,
@@ -638,6 +639,17 @@ class CommandBus:
             return ws.model_copy(update={"library": cleaned}), {
                 "normalized_count": len(cleaned),
                 "cite_keys": [item.cite_key for item in cleaned],
+            }
+        if cmd == "library.add":
+            raw_items = p.get("items")
+            if not isinstance(raw_items, list):
+                raise ValueError("library.add requires a list 'items'.")
+            incoming = [LibraryItem.model_validate(item) for item in raw_items]
+            merged_lib = normalize_and_deduplicate_library([*ws.library, *incoming])
+            return ws.model_copy(update={"library": merged_lib}), {
+                "added_count": len(incoming),
+                "total_library_count": len(merged_lib),
+                "cite_keys": [item.cite_key for item in merged_lib],
             }
 
         # --- timeline.write ---

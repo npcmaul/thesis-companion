@@ -4,10 +4,23 @@ from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 
+from backend.app.adapters.compiler import (
+    CompilerAdapter,
+    CompileRequest,
+    CompileResult,
+    DockerSandboxedCompilerAdapter,
+)
+from backend.app.adapters.literature import (
+    InvalidPdfError,
+    OpenAlexAdapter,
+    ParsedPdfResult,
+    PdfIngestionAdapter,
+    ZoteroV3Adapter,
+)
 from backend.app.adapters.mock_agent import DeterministicMockAgent
 from backend.app.adapters.repository import (
     CheckpointNotFoundError,
@@ -17,10 +30,13 @@ from backend.app.adapters.repository import (
 )
 from backend.app.domain.models import (
     AgUiEvent,
+    CapabilityGroup,
     CitationStyle,
+    CommandDecision,
     CommandEnvelope,
     CommandResult,
     InvalidPathError,
+    LibraryItem,
     PermissionMode,
     ResourceNotFoundError,
     WorkspaceState,
@@ -32,6 +48,10 @@ from backend.app.services.command_bus import (
     ReadOnlyWorkspaceError,
 )
 from backend.app.services.event_hub import EventHub
+from backend.app.services.zip_export import (
+    build_manuscript_zip_bundle,
+    ordered_manuscript_tex_contents,
+)
 
 
 class CreateWorkspaceRequest(BaseModel):
@@ -53,6 +73,33 @@ class MockRunResponse(BaseModel):
     results: list[CommandResult]
 
 
+class OpenAlexImportRequest(BaseModel):
+    query: str
+    per_page: int = Field(default=10, ge=1, le=50)
+    session_id: str = "literature_import"
+
+
+class ZoteroImportRequest(BaseModel):
+    zotero_user_id: str
+    limit: int = Field(default=25, ge=1, le=100)
+    session_id: str = "literature_import"
+
+
+class LibraryImportResponse(BaseModel):
+    imported_items: list[LibraryItem]
+    command_result: CommandResult
+
+
+class PdfUploadResponse(BaseModel):
+    parsed: ParsedPdfResult
+    command_result: CommandResult
+
+
+class CompileEndpointResponse(BaseModel):
+    command_result: CommandResult
+    compile_result: CompileResult | None = None
+
+
 def _require_user_id(
     x_user_id: Annotated[str | None, Header(alias="X-User-Id")] = None,
 ) -> str:
@@ -64,38 +111,20 @@ def _require_user_id(
 UserIdDep = Annotated[str, Depends(_require_user_id)]
 
 
-def _ordered_tex_contents(ws: WorkspaceState) -> list[str]:
-    """Collect manuscript .tex contents in Vertical Timeline order, then remaining .tex files."""
-    seen_ids: set[str] = set()
-    contents: list[str] = []
-
-    for item in sorted(ws.timeline, key=lambda t: (t.position, t.id)):
-        if item.linked_file_id is None:
-            continue
-        if not item.include_in_latex:
-            seen_ids.add(item.linked_file_id)
-            continue
-        file_obj = ws.files.get(item.linked_file_id)
-        if file_obj is None:
-            continue
-        if file_obj.format_ext.lower() == ".tex" or file_obj.path.lower().endswith(".tex"):
-            contents.append(file_obj.content)
-            seen_ids.add(file_obj.id)
-
-    for file_obj in sorted(ws.files.values(), key=lambda f: f.path):
-        if file_obj.id in seen_ids:
-            continue
-        if file_obj.path.lower() == "main.tex":
-            continue
-        if file_obj.format_ext.lower() == ".tex" or file_obj.path.lower().endswith(".tex"):
-            contents.append(file_obj.content)
-            seen_ids.add(file_obj.id)
-
-    return contents
-
-
-def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
+def create_app(
+    repo: WorkspaceRepository | None = None,
+    *,
+    openalex: OpenAlexAdapter | None = None,
+    zotero: ZoteroV3Adapter | None = None,
+    pdf_ingestion: PdfIngestionAdapter | None = None,
+    compiler: CompilerAdapter | None = None,
+) -> FastAPI:
     repository: WorkspaceRepository = repo or InMemoryWorkspaceRepository()
+    openalex_adapter = openalex or OpenAlexAdapter()
+    zotero_adapter = zotero or ZoteroV3Adapter()
+    pdf_adapter = pdf_ingestion or PdfIngestionAdapter()
+    compiler_adapter: CompilerAdapter = compiler or DockerSandboxedCompilerAdapter()
+
     event_hub = EventHub()
     bus = CommandBus(
         repo=repository,
@@ -103,7 +132,7 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
     )
     mock_agent = DeterministicMockAgent(bus=bus, event_hub=event_hub, repo=repository)
 
-    app = FastAPI(title="Thesis Companion Deterministic Orchestrator", version="0.1.0")
+    app = FastAPI(title="Thesis Companion Deterministic Orchestrator", version="0.2.0")
 
     @app.exception_handler(TenantAccessError)
     async def _handle_tenant_error(_request: Request, exc: TenantAccessError) -> JSONResponse:
@@ -122,6 +151,10 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
 
     @app.exception_handler(InvalidPathError)
     async def _handle_path_error(_request: Request, exc: InvalidPathError) -> JSONResponse:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(InvalidPdfError)
+    async def _handle_pdf_error(_request: Request, exc: InvalidPdfError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.exception_handler(CheckpointNotFoundError)
@@ -207,9 +240,184 @@ def create_app(repo: WorkspaceRepository | None = None) -> FastAPI:
         style: Annotated[CitationStyle | None, Query()] = None,
     ) -> DafpusBuildResult:
         ws = repository.get_workspace(user_id, workspace_id)
-        tex_contents = _ordered_tex_contents(ws)
+        tex_contents = ordered_manuscript_tex_contents(ws)
         effective_style = style or ws.citation_style
         return build_strict_cited_dafpus(ws.library, tex_contents, style=effective_style)
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/library/import/openalex",
+        response_model=LibraryImportResponse,
+    )
+    def import_from_openalex(
+        workspace_id: str,
+        body: OpenAlexImportRequest,
+        user_id: UserIdDep,
+    ) -> LibraryImportResponse:
+        ws = repository.get_workspace(user_id, workspace_id)
+        if ws.permission_mode == PermissionMode.READ_ONLY:
+            cmd_res = bus.execute(
+                user_id=user_id,
+                envelope=CommandEnvelope(
+                    command_id=f"oa_{uuid4().hex[:10]}",
+                    workspace_id=workspace_id,
+                    actor="human",
+                    session_id=body.session_id,
+                    declared_mode=ws.permission_mode,
+                    declared_groups=[CapabilityGroup.FILES_WRITE],
+                    command="library.add",
+                    payload={"items": []},
+                    rationale=f"Import OpenAlex works for query: {body.query}",
+                ),
+            )
+            return LibraryImportResponse(imported_items=[], command_result=cmd_res)
+
+        items = openalex_adapter.search_works(body.query, per_page=body.per_page)
+        cmd_res = bus.execute(
+            user_id=user_id,
+            envelope=CommandEnvelope(
+                command_id=f"oa_{uuid4().hex[:10]}",
+                workspace_id=workspace_id,
+                actor="human",
+                session_id=body.session_id,
+                declared_mode=ws.permission_mode,
+                declared_groups=[CapabilityGroup.FILES_WRITE],
+                command="library.add",
+                payload={"items": [item.model_dump(mode="json") for item in items]},
+                rationale=f"Import {len(items)} OpenAlex works for query: {body.query}",
+            ),
+        )
+        return LibraryImportResponse(imported_items=items, command_result=cmd_res)
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/library/import/zotero",
+        response_model=LibraryImportResponse,
+    )
+    def import_from_zotero(
+        workspace_id: str,
+        body: ZoteroImportRequest,
+        user_id: UserIdDep,
+        x_zotero_api_key: Annotated[str | None, Header(alias="X-Zotero-API-Key")] = None,
+    ) -> LibraryImportResponse:
+        ws = repository.get_workspace(user_id, workspace_id)
+        if x_zotero_api_key is None or not x_zotero_api_key.strip():
+            raise ValueError("Missing X-Zotero-API-Key header.")
+
+        if ws.permission_mode == PermissionMode.READ_ONLY:
+            cmd_res = bus.execute(
+                user_id=user_id,
+                envelope=CommandEnvelope(
+                    command_id=f"zot_{uuid4().hex[:10]}",
+                    workspace_id=workspace_id,
+                    actor="human",
+                    session_id=body.session_id,
+                    declared_mode=ws.permission_mode,
+                    declared_groups=[CapabilityGroup.FILES_WRITE],
+                    command="library.add",
+                    payload={"items": []},
+                    rationale=f"Import Zotero v3 library for user {body.zotero_user_id}",
+                ),
+            )
+            return LibraryImportResponse(imported_items=[], command_result=cmd_res)
+
+        items = zotero_adapter.fetch_user_items(
+            zotero_user_id=body.zotero_user_id,
+            api_key=x_zotero_api_key,
+            limit=body.limit,
+        )
+        cmd_res = bus.execute(
+            user_id=user_id,
+            envelope=CommandEnvelope(
+                command_id=f"zot_{uuid4().hex[:10]}",
+                workspace_id=workspace_id,
+                actor="human",
+                session_id=body.session_id,
+                declared_mode=ws.permission_mode,
+                declared_groups=[CapabilityGroup.FILES_WRITE],
+                command="library.add",
+                payload={"items": [item.model_dump(mode="json") for item in items]},
+                rationale=f"Import {len(items)} Zotero v3 works",
+            ),
+        )
+        return LibraryImportResponse(imported_items=items, command_result=cmd_res)
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/library/upload-pdf",
+        response_model=PdfUploadResponse,
+    )
+    async def upload_pdf(
+        workspace_id: str,
+        user_id: UserIdDep,
+        file: Annotated[UploadFile, File(...)],
+    ) -> PdfUploadResponse:
+        ws = repository.get_workspace(user_id, workspace_id)
+        filename = file.filename or "upload.pdf"
+        raw_bytes = await file.read()
+        parsed = pdf_adapter.ingest_pdf(filename=filename, raw_bytes=raw_bytes)
+        cmd_res = bus.execute(
+            user_id=user_id,
+            envelope=CommandEnvelope(
+                command_id=f"pdf_{uuid4().hex[:10]}",
+                workspace_id=workspace_id,
+                actor="human",
+                session_id="pdf_upload",
+                declared_mode=ws.permission_mode,
+                declared_groups=[CapabilityGroup.FILES_WRITE],
+                command="library.add",
+                payload={"items": [parsed.item.model_dump(mode="json")]},
+                rationale=f"Ingest uploaded local PDF {parsed.filename}",
+            ),
+        )
+        return PdfUploadResponse(parsed=parsed, command_result=cmd_res)
+
+    @app.post(
+        "/api/v1/workspaces/{workspace_id}/compile",
+        response_model=CompileEndpointResponse,
+    )
+    def compile_workspace(
+        workspace_id: str,
+        body: CompileRequest,
+        user_id: UserIdDep,
+    ) -> CompileEndpointResponse:
+        ws = repository.get_workspace(user_id, workspace_id)
+        command_name = "compiler.build_partial" if body.target_item_id else "compiler.build_full"
+        payload: dict[str, object] = {"engine": body.engine.value, "entry_file": body.entry_file}
+        if body.target_item_id is not None:
+            payload["target_item_id"] = body.target_item_id
+
+        cmd_res = bus.execute(
+            user_id=user_id,
+            envelope=CommandEnvelope(
+                command_id=f"cmp_{uuid4().hex[:10]}",
+                workspace_id=workspace_id,
+                actor="human",
+                session_id="compiler",
+                declared_mode=ws.permission_mode,
+                declared_groups=[CapabilityGroup.COMPILER_RUN],
+                command=command_name,
+                payload=payload,
+                rationale=f"Compile workspace via {body.engine.value}",
+            ),
+        )
+        if cmd_res.decision != CommandDecision.EXECUTED:
+            return CompileEndpointResponse(command_result=cmd_res, compile_result=None)
+
+        fresh_ws = repository.get_workspace(user_id, workspace_id)
+        compile_res = compiler_adapter.compile(fresh_ws, body)
+        return CompileEndpointResponse(command_result=cmd_res, compile_result=compile_res)
+
+    @app.get("/api/v1/workspaces/{workspace_id}/export.zip")
+    def export_workspace_zip(
+        workspace_id: str,
+        user_id: UserIdDep,
+        style: Annotated[CitationStyle | None, Query()] = None,
+    ) -> Response:
+        ws = repository.get_workspace(user_id, workspace_id)
+        bundle = build_manuscript_zip_bundle(ws, style=style)
+        return Response(
+            content=bundle,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{workspace_id}.zip"'},
+        )
 
     @app.post("/api/v1/workspaces/{workspace_id}/agent/mock-run", response_model=MockRunResponse)
     def run_mock_agent(
