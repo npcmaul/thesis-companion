@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0.0",
+  "domain": "swe",
+  "default_visual_artifact_editor": "lavish-axi",
+  "skill_priority": [
+    "lavish",
+    "lavish-workflow",
+    "swe-intent-intake",
+    "swe-e2e-quality",
+    "improve-codebase-architecture",
+    "writing-plans",
+    "executing-plans",
+    "using-git-worktrees"
+  ],
+  "installed_tools": [
+    "lavish-axi",
+    "git",
+    "ruff",
+    "pytest",
+    "mypy"
+  ],
+  "installed_shims": [
+    "lavish-axi",
+    "lavish-lint"
+  ],
+  "installed_skills": [
+    "executing-plans",
+    "improve-codebase-architecture",
+    "lavish",
+    "lavish-workflow",
+    "swe-e2e-quality",
+    "swe-intent-intake",
+    "using-git-worktrees",
+    "writing-plans"
+  ],
+  "forbidden_tools": [],
+  "forbidden_skills": [
+    "find-skills",
+    "caveman-compress"
+  ],
+  "permissions": {
+    "sandbox_default": "run-bwrap.sh",
+    "network_default": "none",
+    "memory_max": "4G"
+  },
+  "selected_ui_skill": null
+}
