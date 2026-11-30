@@ -2,6 +2,7 @@ import json
 import pathlib
 import unittest
 
+
 class SoftwareEnvironmentTest(unittest.TestCase):
     def setUp(self):
         self.software_dir = pathlib.Path(__file__).resolve().parent.parent
