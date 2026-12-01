@@ -165,7 +165,7 @@ def test_docker_compiler_rejects_flag_injection_and_path_traversal() -> None:
     runner = _RecordingRunner()
     adapter = DockerSandboxedCompilerAdapter(runner=runner)
 
-    with pytest.raises(ValidationError, match="must not start with"):
+    with pytest.raises(ValidationError, match="Unsafe entry_file"):
         adapter.compile(ws, CompileRequest(engine=CompilerEngine.TECTONIC, entry_file="-shell-escape"))
     with pytest.raises(ValidationError, match="Unsafe path segment"):
         adapter.compile(ws, CompileRequest(engine=CompilerEngine.TYPST, entry_file="../main.typ"))

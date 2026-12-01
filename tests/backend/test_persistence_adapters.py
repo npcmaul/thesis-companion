@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from backend.app.adapters.repository import CheckpointNotFoundError, TenantAccessError
 from backend.app.adapters.sqlite_repository import SQLiteWorkspaceRepository
@@ -146,8 +147,8 @@ def test_supabase_repository_sends_rls_headers_and_handles_zero_rows_as_403() ->
 
     cfg = SupabaseConfig(
         url="https://demo.supabase.co",
-        anon_key="sb_anon_demo_key",
-        access_token="user_jwt_secret_token",
+        anon_key=SecretStr("sb_anon_demo_key"),
+        access_token=SecretStr("user_jwt_secret_token"),
     )
     assert "user_jwt_secret_token" not in repr(cfg)
     assert "sb_anon_demo_key" not in repr(cfg)

@@ -9,6 +9,16 @@ from backend.app.services.auto_dafpus import build_strict_cited_dafpus
 from backend.app.services.timeline_latex import sync_main_tex
 
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+RESERVED_BUNDLE_FILENAMES: frozenset[str] = frozenset({"references.bib", "manifest.json"})
+
+
+def is_reserved_bundle_path(rel_path: str) -> bool:
+    """Return True if rel_path collides case-insensitively with reserved bundle outputs."""
+    lower = rel_path.lower()
+    for reserved in RESERVED_BUNDLE_FILENAMES:
+        if lower == reserved or lower.startswith(f"{reserved}/"):
+            return True
+    return False
 
 
 def ordered_manuscript_tex_contents(ws: WorkspaceState) -> list[str]:
@@ -75,6 +85,8 @@ def build_manuscript_zip_bundle(
         if file_obj.id in excluded_file_ids:
             continue
         safe_path = validate_relative_path(file_obj.path)
+        if is_reserved_bundle_path(safe_path):
+            continue
         entries[safe_path] = file_obj.content.encode("utf-8")
 
     entries["references.bib"] = (dafpus.bibtex + ("\n" if dafpus.bibtex else "")).encode("utf-8")
@@ -86,7 +98,7 @@ def build_manuscript_zip_bundle(
         "cited_keys": [item.cite_key for item in dafpus.cited_items],
         "uncited_keys": dafpus.uncited_keys,
         "missing_keys": dafpus.missing_keys,
-        "files": sorted([*entries.keys(), "manifest.json"]),
+        "files": sorted(set(entries.keys()) | {"manifest.json"}),
     }
     entries["manifest.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(
         "utf-8"

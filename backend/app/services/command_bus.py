@@ -5,7 +5,12 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import uuid4
 
-from backend.app.adapters.repository import WorkspaceRepository
+from backend.app.adapters.compiler import (
+    CompilerAdapter,
+    CompilerEngine,
+    CompileRequest,
+)
+from backend.app.adapters.repository import ApprovalStateError, WorkspaceRepository
 from backend.app.domain.models import (
     AgUiEvent,
     AuditEntry,
@@ -39,10 +44,6 @@ __all__ = [
     "ResourceNotFoundError",
     "compute_json_patch",
 ]
-
-
-class ApprovalStateError(ValueError):
-    """Raised when resolving a missing or already-consumed approval token (HTTP 409)."""
 
 
 class ReadOnlyWorkspaceError(PermissionError):
@@ -118,10 +119,12 @@ class CommandBus:
         repo: WorkspaceRepository,
         policy_gate: PolicyGate | None = None,
         event_sink: Callable[[AgUiEvent], None] | None = None,
+        compiler: CompilerAdapter | None = None,
     ) -> None:
         self._repo = repo
         self._policy = policy_gate or PolicyGate()
         self._event_sink = event_sink
+        self._compiler = compiler
 
     def _emit(
         self,
@@ -268,6 +271,12 @@ class CommandBus:
                     approval_id=approval_id,
                 )
             else:
+                new_state, data = self._run_compiler_if_configured(
+                    ws=ws,
+                    new_state=new_state,
+                    data=data,
+                    envelope=envelope,
+                )
                 result = self._commit_allowed(
                     user_id=user_id,
                     ws=ws,
@@ -373,6 +382,12 @@ class CommandBus:
                 else:
                     # Pure computation BEFORE mutating approval status or creating checkpoint
                     new_state, data = self._dispatch_command(ws, pending.envelope)
+                    new_state, data = self._run_compiler_if_configured(
+                        ws=ws,
+                        new_state=new_state,
+                        data=data,
+                        envelope=pending.envelope,
+                    )
 
                     approved_record = pending.model_copy(update={"status": "approved"})
                     self._repo.update_pending_approval(user_id, approved_record)
@@ -515,6 +530,53 @@ class CommandBus:
             checkpoint_id=checkpoint_id,
             data=data,
             state_delta=state_delta,
+        )
+
+    def _run_compiler_if_configured(
+        self,
+        *,
+        ws: WorkspaceState,
+        new_state: WorkspaceState,
+        data: dict[str, Any],
+        envelope: CommandEnvelope,
+    ) -> tuple[WorkspaceState, dict[str, Any]]:
+        if self._compiler is None or envelope.command not in {
+            "compiler.build_partial",
+            "compiler.build_full",
+        }:
+            return new_state, data
+        req = self._build_compile_request(envelope)
+        compile_res = self._compiler.compile(ws, req)
+        log_line = (
+            f"[{envelope.command}] engine={req.engine.value} "
+            f"exit={compile_res.exit_code} success={compile_res.success}"
+        )
+        updated_ws = ws.model_copy(
+            update={"compiler_logs": [*ws.compiler_logs, log_line]}
+        )
+        updated_data = dict(data)
+        updated_data["compile_result"] = compile_res.model_dump(mode="json")
+        updated_data["log"] = log_line
+        updated_data["status"] = "ok" if compile_res.success else "error"
+        return updated_ws, updated_data
+
+    def _build_compile_request(self, envelope: CommandEnvelope) -> CompileRequest:
+        p = envelope.payload
+        raw_engine = p.get("engine", CompilerEngine.TECTONIC.value)
+        engine = CompilerEngine(str(raw_engine))
+        default_entry = "main.typ" if engine == CompilerEngine.TYPST else "main.tex"
+        raw_entry = p.get("entry_file", default_entry)
+        entry_file = str(raw_entry)
+        raw_target = p.get("target_item_id")
+        target_item_id = str(raw_target) if raw_target is not None else None
+        raw_timeout = p.get("timeout_seconds", 30)
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int):
+            raise ValueError("Compile timeout_seconds must be an integer.")
+        return CompileRequest(
+            engine=engine,
+            entry_file=entry_file,
+            target_item_id=target_item_id,
+            timeout_seconds=raw_timeout,
         )
 
     def _dispatch_command(
@@ -742,6 +804,8 @@ class CommandBus:
         # --- compiler.run ---
         if cmd == "compiler.build_partial":
             target = _require_str(p, "target_item_id")
+            if "engine" in p or self._compiler is not None:
+                self._build_compile_request(envelope)
             includeonly = render_partial_includeonly(target, ws.timeline, ws.files)
             log_line = f"[{cmd}] deterministic dry-run {includeonly}"
             return ws.model_copy(update={"compiler_logs": [*ws.compiler_logs, log_line]}), {
@@ -750,6 +814,8 @@ class CommandBus:
                 "log": log_line,
             }
         if cmd == "compiler.build_full":
+            if "engine" in p or self._compiler is not None:
+                self._build_compile_request(envelope)
             log_line = f"[{cmd}] deterministic dry-run target=all"
             return ws.model_copy(update={"compiler_logs": [*ws.compiler_logs, log_line]}), {
                 "status": "ok",

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from typing import Annotated
 from uuid import uuid4
 
+import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -19,6 +21,7 @@ from backend.app.adapters.literature import (
     OpenAlexAdapter,
     ParsedPdfResult,
     PdfIngestionAdapter,
+    UpstreamLiteratureError,
     ZoteroV3Adapter,
 )
 from backend.app.adapters.mock_agent import DeterministicMockAgent
@@ -32,7 +35,6 @@ from backend.app.domain.models import (
     AgUiEvent,
     CapabilityGroup,
     CitationStyle,
-    CommandDecision,
     CommandEnvelope,
     CommandResult,
     InvalidPathError,
@@ -52,6 +54,9 @@ from backend.app.services.zip_export import (
     build_manuscript_zip_bundle,
     ordered_manuscript_tex_contents,
 )
+
+_SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 class CreateWorkspaceRequest(BaseModel):
@@ -91,7 +96,7 @@ class LibraryImportResponse(BaseModel):
 
 
 class PdfUploadResponse(BaseModel):
-    parsed: ParsedPdfResult
+    parsed: ParsedPdfResult | None = None
     command_result: CommandResult
 
 
@@ -103,12 +108,29 @@ class CompileEndpointResponse(BaseModel):
 def _require_user_id(
     x_user_id: Annotated[str | None, Header(alias="X-User-Id")] = None,
 ) -> str:
-    if x_user_id is None or not x_user_id.strip():
+    if x_user_id is None:
         raise HTTPException(status_code=401, detail="Missing X-User-Id header.")
-    return x_user_id.strip()
+    cleaned = x_user_id.strip()
+    if not _SAFE_USER_ID_RE.match(cleaned):
+        raise HTTPException(status_code=401, detail="Invalid X-User-Id header.")
+    return cleaned
 
 
 UserIdDep = Annotated[str, Depends(_require_user_id)]
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise InvalidPdfError(f"PDF upload exceeds maximum allowed size ({max_bytes} bytes).")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def create_app(
@@ -129,6 +151,7 @@ def create_app(
     bus = CommandBus(
         repo=repository,
         event_sink=lambda ev: event_hub.publish(ev.workspace_id, ev),
+        compiler=compiler_adapter,
     )
     mock_agent = DeterministicMockAgent(bus=bus, event_hub=event_hub, repo=repository)
 
@@ -156,6 +179,13 @@ def create_app(
     @app.exception_handler(InvalidPdfError)
     async def _handle_pdf_error(_request: Request, exc: InvalidPdfError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(UpstreamLiteratureError)
+    async def _handle_upstream_error(
+        _request: Request,
+        exc: UpstreamLiteratureError,
+    ) -> JSONResponse:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
 
     @app.exception_handler(CheckpointNotFoundError)
     async def _handle_cp_error(_request: Request, exc: CheckpointNotFoundError) -> JSONResponse:
@@ -350,9 +380,28 @@ def create_app(
         file: Annotated[UploadFile, File(...)],
     ) -> PdfUploadResponse:
         ws = repository.get_workspace(user_id, workspace_id)
+        if ws.permission_mode == PermissionMode.READ_ONLY:
+            cmd_res = bus.execute(
+                user_id=user_id,
+                envelope=CommandEnvelope(
+                    command_id=f"pdf_{uuid4().hex[:10]}",
+                    workspace_id=workspace_id,
+                    actor="human",
+                    session_id="pdf_upload",
+                    declared_mode=ws.permission_mode,
+                    declared_groups=[CapabilityGroup.FILES_WRITE],
+                    command="library.add",
+                    payload={"items": []},
+                    rationale="Upload local PDF rejected in read_only workspace",
+                ),
+            )
+            return PdfUploadResponse(parsed=None, command_result=cmd_res)
+
         filename = file.filename or "upload.pdf"
-        raw_bytes = await file.read()
-        parsed = pdf_adapter.ingest_pdf(filename=filename, raw_bytes=raw_bytes)
+        raw_bytes = await _read_upload_bounded(file, pdf_adapter.max_bytes)
+        parsed = await anyio.to_thread.run_sync(
+            lambda: pdf_adapter.ingest_pdf(filename=filename, raw_bytes=raw_bytes)
+        )
         cmd_res = bus.execute(
             user_id=user_id,
             envelope=CommandEnvelope(
@@ -380,7 +429,11 @@ def create_app(
     ) -> CompileEndpointResponse:
         ws = repository.get_workspace(user_id, workspace_id)
         command_name = "compiler.build_partial" if body.target_item_id else "compiler.build_full"
-        payload: dict[str, object] = {"engine": body.engine.value, "entry_file": body.entry_file}
+        payload: dict[str, object] = {
+            "engine": body.engine.value,
+            "entry_file": body.entry_file,
+            "timeout_seconds": body.timeout_seconds,
+        }
         if body.target_item_id is not None:
             payload["target_item_id"] = body.target_item_id
 
@@ -398,11 +451,12 @@ def create_app(
                 rationale=f"Compile workspace via {body.engine.value}",
             ),
         )
-        if cmd_res.decision != CommandDecision.EXECUTED:
-            return CompileEndpointResponse(command_result=cmd_res, compile_result=None)
-
-        fresh_ws = repository.get_workspace(user_id, workspace_id)
-        compile_res = compiler_adapter.compile(fresh_ws, body)
+        raw_compile = cmd_res.data.get("compile_result")
+        compile_res = (
+            CompileResult.model_validate(raw_compile)
+            if isinstance(raw_compile, dict)
+            else None
+        )
         return CompileEndpointResponse(command_result=cmd_res, compile_result=compile_res)
 
     @app.get("/api/v1/workspaces/{workspace_id}/export.zip")
@@ -413,10 +467,11 @@ def create_app(
     ) -> Response:
         ws = repository.get_workspace(user_id, workspace_id)
         bundle = build_manuscript_zip_bundle(ws, style=style)
+        safe_filename = _SAFE_FILENAME_RE.sub("_", ws.id) or "workspace"
         return Response(
             content=bundle,
             media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="{workspace_id}.zip"'},
+            headers={"Content-Disposition": f'attachment; filename="{safe_filename}.zip"'},
         )
 
     @app.post("/api/v1/workspaces/{workspace_id}/agent/mock-run", response_model=MockRunResponse)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import RLock
@@ -10,7 +11,11 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
-from backend.app.adapters.repository import CheckpointNotFoundError, TenantAccessError
+from backend.app.adapters.repository import (
+    ApprovalStateError,
+    CheckpointNotFoundError,
+    TenantAccessError,
+)
 from backend.app.domain.models import (
     AuditEntry,
     CapabilityGroup,
@@ -20,6 +25,14 @@ from backend.app.domain.models import (
     PermissionMode,
     WorkspaceState,
 )
+
+_SAFE_FILTER_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
+
+
+def _validate_filter_id(value: str, field_name: str) -> str:
+    if not _SAFE_FILTER_ID_RE.match(value):
+        raise ValueError(f"Invalid PostgREST filter identifier for {field_name!r}.")
+    return value
 
 
 class SupabaseConfig(BaseModel):
@@ -43,7 +56,7 @@ class SupabaseConfig(BaseModel):
 
 
 class SupabaseWorkspaceRepository:
-    """Supabase PostgREST RLS adapter implementing WorkspaceRepository over httpx."""
+    """Request-scoped Supabase PostgREST RLS adapter implementing WorkspaceRepository."""
 
     def __init__(
         self,
@@ -68,6 +81,43 @@ class SupabaseWorkspaceRepository:
     def _rest_url(self, table: str) -> str:
         return f"{self._config.url}/rest/v1/{table}"
 
+    def _request_json(
+        self,
+        method: str,
+        table: str,
+        *,
+        params: dict[str, str] | None = None,
+        json_body: dict[str, Any] | None = None,
+        prefer: str | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            resp = self._client.request(
+                method,
+                self._rest_url(table),
+                headers=self._headers(prefer=prefer),
+                params=params,
+                json=json_body,
+            )
+            if resp.status_code in {401, 403}:
+                raise TenantAccessError("Workspace access denied by Supabase RLS policy.")
+            resp.raise_for_status()
+            data = resp.json()
+        except TenantAccessError:
+            raise
+        except httpx.HTTPError:
+            # Strip httpx.Request (which holds apikey & Authorization headers) from exception chain
+            raise RuntimeError(
+                f"Supabase PostgREST request failed for table {table!r}."
+            ) from None
+        except ValueError:
+            raise RuntimeError(
+                f"Supabase PostgREST returned invalid JSON for table {table!r}."
+            ) from None
+
+        if not isinstance(data, list):
+            raise RuntimeError(f"Unexpected PostgREST response shape for table {table!r}.")
+        return data
+
     @contextmanager
     def transaction(self) -> Iterator[None]:
         with self._lock:
@@ -86,6 +136,7 @@ class SupabaseWorkspaceRepository:
         permission_mode: PermissionMode = PermissionMode.APPROVE_EDITS,
         citation_style: CitationStyle = CitationStyle.APA7,
     ) -> WorkspaceState:
+        _validate_filter_id(owner_id, "owner_id")
         ws = WorkspaceState(
             id=f"ws_{uuid4().hex[:12]}",
             owner_id=owner_id,
@@ -93,58 +144,60 @@ class SupabaseWorkspaceRepository:
             permission_mode=permission_mode,
             citation_style=citation_style,
         )
-        payload = {
-            "id": ws.id,
-            "owner_id": ws.owner_id,
-            "title": ws.title,
-            "permission_mode": ws.permission_mode.value,
-            "citation_style": ws.citation_style.value,
-            "state_json": ws.model_dump(mode="json"),
-        }
-        resp = self._client.post(
-            self._rest_url("workspaces"),
-            headers=self._headers(prefer="return=representation"),
-            json=payload,
+        rows = self._request_json(
+            "POST",
+            "workspaces",
+            prefer="return=representation",
+            json_body={
+                "id": ws.id,
+                "owner_id": ws.owner_id,
+                "title": ws.title,
+                "permission_mode": ws.permission_mode.value,
+                "citation_style": ws.citation_style.value,
+                "state_json": ws.model_dump(mode="json"),
+            },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return WorkspaceState.model_validate(row["state_json"])
 
     def get_workspace(self, user_id: str, workspace_id: str) -> WorkspaceState:
-        resp = self._client.get(
-            self._rest_url("workspaces"),
-            headers=self._headers(),
-            params={"id": f"eq.{workspace_id}", "owner_id": f"eq.{user_id}", "select": "*"},
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        rows = self._request_json(
+            "GET",
+            "workspaces",
+            params={"id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return WorkspaceState.model_validate(row["state_json"])
 
     def list_workspaces(self, user_id: str) -> list[WorkspaceState]:
-        resp = self._client.get(
-            self._rest_url("workspaces"),
-            headers=self._headers(),
-            params={"owner_id": f"eq.{user_id}", "select": "*"},
+        uid = _validate_filter_id(user_id, "user_id")
+        rows = self._request_json(
+            "GET",
+            "workspaces",
+            params={"owner_id": f"eq.{uid}", "select": "*"},
         )
-        resp.raise_for_status()
-        return [WorkspaceState.model_validate(r["state_json"]) for r in resp.json()]
+        return [WorkspaceState.model_validate(r["state_json"]) for r in rows]
 
     def save_workspace(self, user_id: str, state: WorkspaceState) -> WorkspaceState:
-        if state.owner_id != user_id:
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(state.id, "workspace_id")
+        if state.owner_id != uid:
             raise TenantAccessError("Cannot save workspace owned by another tenant.")
-        resp = self._client.patch(
-            self._rest_url("workspaces"),
-            headers=self._headers(prefer="return=representation"),
-            params={"id": f"eq.{state.id}", "owner_id": f"eq.{user_id}"},
-            json={
+        rows = self._request_json(
+            "PATCH",
+            "workspaces",
+            prefer="return=representation",
+            params={"id": f"eq.{wid}", "owner_id": f"eq.{uid}"},
+            json_body={
                 "title": state.title,
                 "permission_mode": state.permission_mode.value,
                 "citation_style": state.citation_style.value,
                 "state_json": state.model_dump(mode="json"),
             },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return WorkspaceState.model_validate(row["state_json"])
 
     def create_checkpoint(
@@ -156,29 +209,31 @@ class SupabaseWorkspaceRepository:
         *,
         capability_group: CapabilityGroup | None = None,
     ) -> Checkpoint:
-        if snapshot.id != workspace_id or snapshot.owner_id != user_id:
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        if snapshot.id != wid or snapshot.owner_id != uid:
             raise TenantAccessError("Checkpoint snapshot tenant/workspace mismatch.")
         cp = Checkpoint(
             id=f"cp_{uuid4().hex[:12]}",
-            workspace_id=workspace_id,
+            workspace_id=wid,
             command_id=command_id,
             capability_group=capability_group,
             snapshot=snapshot.model_copy(deep=True),
         )
-        resp = self._client.post(
-            self._rest_url("checkpoints"),
-            headers=self._headers(prefer="return=representation"),
-            json={
+        rows = self._request_json(
+            "POST",
+            "checkpoints",
+            prefer="return=representation",
+            json_body={
                 "id": cp.id,
-                "workspace_id": workspace_id,
-                "owner_id": user_id,
+                "workspace_id": wid,
+                "owner_id": uid,
                 "command_id": command_id,
                 "capability_group": capability_group.value if capability_group else None,
                 "snapshot_json": cp.model_dump(mode="json"),
             },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return Checkpoint.model_validate(row["snapshot_json"])
 
     def get_checkpoint(
@@ -187,36 +242,34 @@ class SupabaseWorkspaceRepository:
         workspace_id: str,
         checkpoint_id: str,
     ) -> Checkpoint | None:
-        self.get_workspace(user_id, workspace_id)
-        resp = self._client.get(
-            self._rest_url("checkpoints"),
-            headers=self._headers(),
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        cid = _validate_filter_id(checkpoint_id, "checkpoint_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "GET",
+            "checkpoints",
             params={
-                "id": f"eq.{checkpoint_id}",
-                "workspace_id": f"eq.{workspace_id}",
-                "owner_id": f"eq.{user_id}",
+                "id": f"eq.{cid}",
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
                 "select": "*",
             },
         )
-        resp.raise_for_status()
-        rows = resp.json()
         if not rows:
             return None
         return Checkpoint.model_validate(rows[0]["snapshot_json"])
 
     def list_checkpoints(self, user_id: str, workspace_id: str) -> list[Checkpoint]:
-        self.get_workspace(user_id, workspace_id)
-        resp = self._client.get(
-            self._rest_url("checkpoints"),
-            headers=self._headers(),
-            params={
-                "workspace_id": f"eq.{workspace_id}",
-                "owner_id": f"eq.{user_id}",
-                "select": "*",
-            },
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "GET",
+            "checkpoints",
+            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
         )
-        resp.raise_for_status()
-        return [Checkpoint.model_validate(r["snapshot_json"]) for r in resp.json()]
+        return [Checkpoint.model_validate(r["snapshot_json"]) for r in rows]
 
     def restore_checkpoint(
         self,
@@ -244,20 +297,22 @@ class SupabaseWorkspaceRepository:
         user_id: str,
         approval: PendingApproval,
     ) -> PendingApproval:
-        self.get_workspace(user_id, approval.workspace_id)
-        resp = self._client.post(
-            self._rest_url("pending_approvals"),
-            headers=self._headers(prefer="return=representation"),
-            json={
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(approval.workspace_id, "workspace_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "POST",
+            "pending_approvals",
+            prefer="return=representation",
+            json_body={
                 "approval_id": approval.approval_id,
-                "workspace_id": approval.workspace_id,
-                "owner_id": user_id,
+                "workspace_id": wid,
+                "owner_id": uid,
                 "status": approval.status,
                 "approval_json": approval.model_dump(mode="json"),
             },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return PendingApproval.model_validate(row["approval_json"])
 
     def get_pending_approval(
@@ -266,19 +321,20 @@ class SupabaseWorkspaceRepository:
         workspace_id: str,
         approval_id: str,
     ) -> PendingApproval | None:
-        self.get_workspace(user_id, workspace_id)
-        resp = self._client.get(
-            self._rest_url("pending_approvals"),
-            headers=self._headers(),
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        aid = _validate_filter_id(approval_id, "approval_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "GET",
+            "pending_approvals",
             params={
-                "approval_id": f"eq.{approval_id}",
-                "workspace_id": f"eq.{workspace_id}",
-                "owner_id": f"eq.{user_id}",
+                "approval_id": f"eq.{aid}",
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
                 "select": "*",
             },
         )
-        resp.raise_for_status()
-        rows = resp.json()
         if not rows:
             return None
         return PendingApproval.model_validate(rows[0]["approval_json"])
@@ -288,70 +344,73 @@ class SupabaseWorkspaceRepository:
         user_id: str,
         approval: PendingApproval,
     ) -> PendingApproval:
-        self.get_workspace(user_id, approval.workspace_id)
-        resp = self._client.patch(
-            self._rest_url("pending_approvals"),
-            headers=self._headers(prefer="return=representation"),
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(approval.workspace_id, "workspace_id")
+        aid = _validate_filter_id(approval.approval_id, "approval_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "PATCH",
+            "pending_approvals",
+            prefer="return=representation",
             params={
-                "approval_id": f"eq.{approval.approval_id}",
-                "workspace_id": f"eq.{approval.workspace_id}",
-                "owner_id": f"eq.{user_id}",
+                "approval_id": f"eq.{aid}",
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
+                "status": "eq.pending",
             },
-            json={
+            json_body={
                 "status": approval.status,
                 "approval_json": approval.model_dump(mode="json"),
             },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
-        return PendingApproval.model_validate(row["approval_json"])
+        if not rows:
+            raise ApprovalStateError(
+                f"Approval {approval.approval_id!r} was already resolved or not found."
+            )
+        return PendingApproval.model_validate(rows[0]["approval_json"])
 
     def list_pending_approvals(
         self,
         user_id: str,
         workspace_id: str,
     ) -> list[PendingApproval]:
-        self.get_workspace(user_id, workspace_id)
-        resp = self._client.get(
-            self._rest_url("pending_approvals"),
-            headers=self._headers(),
-            params={
-                "workspace_id": f"eq.{workspace_id}",
-                "owner_id": f"eq.{user_id}",
-                "select": "*",
-            },
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "GET",
+            "pending_approvals",
+            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
         )
-        resp.raise_for_status()
-        return [PendingApproval.model_validate(r["approval_json"]) for r in resp.json()]
+        return [PendingApproval.model_validate(r["approval_json"]) for r in rows]
 
     def append_audit(self, user_id: str, entry: AuditEntry) -> AuditEntry:
-        self.get_workspace(user_id, entry.workspace_id)
-        resp = self._client.post(
-            self._rest_url("permission_audit_logs"),
-            headers=self._headers(prefer="return=representation"),
-            json={
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(entry.workspace_id, "workspace_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "POST",
+            "permission_audit_logs",
+            prefer="return=representation",
+            json_body={
                 "id": entry.id,
-                "workspace_id": entry.workspace_id,
-                "owner_id": user_id,
+                "workspace_id": wid,
+                "owner_id": uid,
                 "command_id": entry.command_id,
                 "decision": entry.decision.value,
                 "audit_json": entry.model_dump(mode="json"),
             },
         )
-        resp.raise_for_status()
-        row = self._require_row(resp.json())
+        row = self._require_row(rows)
         return AuditEntry.model_validate(row["audit_json"])
 
     def list_audit_logs(self, user_id: str, workspace_id: str) -> list[AuditEntry]:
-        self.get_workspace(user_id, workspace_id)
-        resp = self._client.get(
-            self._rest_url("permission_audit_logs"),
-            headers=self._headers(),
-            params={
-                "workspace_id": f"eq.{workspace_id}",
-                "owner_id": f"eq.{user_id}",
-                "select": "*",
-            },
+        uid = _validate_filter_id(user_id, "user_id")
+        wid = _validate_filter_id(workspace_id, "workspace_id")
+        self.get_workspace(uid, wid)
+        rows = self._request_json(
+            "GET",
+            "permission_audit_logs",
+            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
         )
-        resp.raise_for_status()
-        return [AuditEntry.model_validate(r["audit_json"]) for r in resp.json()]
+        return [AuditEntry.model_validate(r["audit_json"]) for r in rows]

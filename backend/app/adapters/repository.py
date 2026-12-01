@@ -25,6 +25,10 @@ class CheckpointNotFoundError(ValueError):
     """Raised when a checkpoint does not exist within the specified workspace."""
 
 
+class ApprovalStateError(ValueError):
+    """Raised when resolving a missing or already-consumed approval token (HTTP 409)."""
+
+
 class WorkspaceRepository(Protocol):
     @contextmanager
     def transaction(self) -> Iterator[None]: ...

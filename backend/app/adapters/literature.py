@@ -49,6 +49,10 @@ class InvalidPdfError(ValueError):
     """Raised when uploaded PDF bytes violate magic-header, size, or parsing constraints."""
 
 
+class UpstreamLiteratureError(RuntimeError):
+    """Sanitized upstream literature API error stripped of secret request headers."""
+
+
 class ParsedPdfResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -84,10 +88,12 @@ class OpenAlexAdapter:
         mailto: str | None = None,
         client: httpx.Client | None = None,
         timeout_seconds: float = 10.0,
+        max_response_bytes: int = 5 * 1024 * 1024,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._mailto = mailto
         self._client = client or httpx.Client(timeout=timeout_seconds)
+        self._max_response_bytes = max_response_bytes
 
     def search_works(self, query: str, *, per_page: int = 10) -> list[LibraryItem]:
         cleaned_query = query.strip()
@@ -100,9 +106,21 @@ class OpenAlexAdapter:
         if self._mailto:
             params["mailto"] = self._mailto
 
-        resp = self._client.get(f"{self._base_url}/works", params=params)
-        resp.raise_for_status()
-        payload = resp.json()
+        try:
+            resp = self._client.get(f"{self._base_url}/works", params=params)
+            if len(resp.content) > self._max_response_bytes:
+                raise UpstreamLiteratureError("OpenAlex upstream response exceeded size limit.")
+            resp.raise_for_status()
+            payload = resp.json()
+        except UpstreamLiteratureError:
+            raise
+        except httpx.HTTPError:
+            raise UpstreamLiteratureError("OpenAlex upstream request failed.") from None
+        except ValueError:
+            raise UpstreamLiteratureError("OpenAlex returned malformed JSON.") from None
+
+        if not isinstance(payload, dict):
+            return []
         raw_results = payload.get("results", [])
         if not isinstance(raw_results, list):
             return []
@@ -166,9 +184,11 @@ class ZoteroV3Adapter:
         base_url: str = "https://api.zotero.org",
         client: httpx.Client | None = None,
         timeout_seconds: float = 10.0,
+        max_response_bytes: int = 5 * 1024 * 1024,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._client = client or httpx.Client(timeout=timeout_seconds)
+        self._max_response_bytes = max_response_bytes
 
     def fetch_user_items(
         self,
@@ -179,21 +199,35 @@ class ZoteroV3Adapter:
     ) -> list[LibraryItem]:
         if not _ZOTERO_USER_ID_RE.match(zotero_user_id):
             raise ValueError("Invalid zotero_user_id format.")
-        if not api_key.strip():
+        if "\r" in api_key or "\n" in api_key or "\x00" in api_key:
+            raise ValueError("Zotero API key contains forbidden control characters.")
+        cleaned_key = api_key.strip()
+        if not cleaned_key:
             raise ValueError("Zotero API key must be non-empty.")
         if limit < 1 or limit > 100:
             raise ValueError("limit must be between 1 and 100.")
 
-        resp = self._client.get(
-            f"{self._base_url}/users/{zotero_user_id}/items",
-            headers={
-                "Zotero-API-Version": "3",
-                "Zotero-API-Key": api_key.strip(),
-            },
-            params={"limit": limit, "format": "json"},
-        )
-        resp.raise_for_status()
-        records = resp.json()
+        try:
+            resp = self._client.get(
+                f"{self._base_url}/users/{zotero_user_id}/items",
+                headers={
+                    "Zotero-API-Version": "3",
+                    "Zotero-API-Key": cleaned_key,
+                },
+                params={"limit": limit, "format": "json"},
+            )
+            if len(resp.content) > self._max_response_bytes:
+                raise UpstreamLiteratureError("Zotero upstream response exceeded size limit.")
+            resp.raise_for_status()
+            records = resp.json()
+        except UpstreamLiteratureError:
+            raise
+        except httpx.HTTPError:
+            # Never chain httpx.HTTPError -> exc.request contains Zotero-API-Key header
+            raise UpstreamLiteratureError("Zotero Web API v3 upstream request failed.") from None
+        except ValueError:
+            raise UpstreamLiteratureError("Zotero Web API v3 returned malformed JSON.") from None
+
         if not isinstance(records, list):
             return []
 
@@ -248,11 +282,22 @@ class ZoteroV3Adapter:
 
 
 class PdfIngestionAdapter:
-    """Deterministic PDF ingestion with magic-header validation and non-DOI local fallback."""
+    """Deterministic PDF ingestion with size, page, and text-expansion bomb bounds."""
 
-    def __init__(self, *, max_bytes: int = 20 * 1024 * 1024, max_pages: int = 200) -> None:
+    def __init__(
+        self,
+        *,
+        max_bytes: int = 20 * 1024 * 1024,
+        max_pages: int = 200,
+        max_extracted_chars: int = 512 * 1024,
+    ) -> None:
         self._max_bytes = max_bytes
         self._max_pages = max_pages
+        self._max_extracted_chars = max_extracted_chars
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
 
     def ingest_pdf(self, *, filename: str, raw_bytes: bytes) -> ParsedPdfResult:
         safe_filename = validate_relative_path(filename)
@@ -270,9 +315,23 @@ class PdfIngestionAdapter:
             page_count = len(reader.pages)
             if page_count == 0:
                 raise InvalidPdfError("PDF contains zero pages.")
-            pages_to_read = reader.pages[: self._max_pages]
-            extracted_chunks = [(page.extract_text() or "").strip() for page in pages_to_read]
-            extracted_text = "\n".join(chunk for chunk in extracted_chunks if chunk)
+
+            chunks: list[str] = []
+            remaining = self._max_extracted_chars
+            for page in reader.pages[: self._max_pages]:
+                if remaining <= 0:
+                    break
+                text = (page.extract_text() or "").strip()
+                if not text:
+                    continue
+                if len(text) > remaining:
+                    chunks.append(text[:remaining])
+                    remaining = 0
+                    break
+                chunks.append(text)
+                remaining -= len(text) + 1
+
+            extracted_text = "\n".join(chunks)[: self._max_extracted_chars]
             meta: dict[str, Any] = dict(reader.metadata) if reader.metadata else {}
             raw_title = str(meta.get("/Title") or "").strip()
             raw_author = str(meta.get("/Author") or "").strip()
