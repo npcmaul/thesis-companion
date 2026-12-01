@@ -183,6 +183,12 @@ class CommandBus:
             "rationale": envelope.rationale,
         }
 
+    def _is_live_compile(self, envelope: CommandEnvelope) -> bool:
+        return self._compiler is not None and envelope.command in {
+            "compiler.build_partial",
+            "compiler.build_full",
+        }
+
     def execute(
         self,
         user_id: str,
@@ -191,6 +197,9 @@ class CommandBus:
         explicit_delete_confirmed: bool = False,
     ) -> CommandResult:
         events_to_emit: list[tuple[str, str, dict[str, Any]]] = []
+        deferred_compile: (
+            tuple[WorkspaceState, CompileRequest, PolicyVerdict, dict[str, Any]] | None
+        ) = None
 
         with self._repo.transaction():
             # 1. Tenant isolation check (raises TenantAccessError on cross-tenant / missing)
@@ -270,18 +279,45 @@ class CommandBus:
                     capability_group=verdict.capability_group,
                     approval_id=approval_id,
                 )
+            elif self._is_live_compile(envelope):
+                # Release DB transaction before running slow Docker compiler subprocess
+                req = self._build_compile_request(envelope)
+                deferred_compile = (ws, req, verdict, data)
             else:
-                new_state, data = self._run_compiler_if_configured(
-                    ws=ws,
-                    new_state=new_state,
-                    data=data,
-                    envelope=envelope,
-                )
                 result = self._commit_allowed(
                     user_id=user_id,
                     ws=ws,
                     new_state=new_state,
                     data=data,
+                    envelope=envelope,
+                    verdict=verdict,
+                    approval_id=None,
+                    events_to_emit=events_to_emit,
+                )
+
+        if deferred_compile is not None:
+            compile_ws, req, verdict, base_data = deferred_compile
+            assert self._compiler is not None
+            compile_res = self._compiler.compile(compile_ws, req)
+            log_line = (
+                f"[{envelope.command}] engine={req.engine.value} "
+                f"exit={compile_res.exit_code} success={compile_res.success}"
+            )
+            updated_data = dict(base_data)
+            updated_data["compile_result"] = compile_res.model_dump(mode="json")
+            updated_data["log"] = log_line
+            updated_data["status"] = "ok" if compile_res.success else "error"
+            with self._repo.transaction():
+                # Re-read latest workspace state so concurrent edits during compile are never lost
+                latest_ws = self._repo.get_workspace(user_id, envelope.workspace_id)
+                updated_ws = latest_ws.model_copy(
+                    update={"compiler_logs": [*latest_ws.compiler_logs, log_line]}
+                )
+                result = self._commit_allowed(
+                    user_id=user_id,
+                    ws=latest_ws,
+                    new_state=updated_ws,
+                    data=updated_data,
                     envelope=envelope,
                     verdict=verdict,
                     approval_id=None,
@@ -301,6 +337,10 @@ class CommandBus:
         approve: bool,
     ) -> CommandResult:
         events_to_emit: list[tuple[str, str, dict[str, Any]]] = []
+        deferred_compile: (
+            tuple[WorkspaceState, PendingApproval, CompileRequest, PolicyVerdict, dict[str, Any]]
+            | None
+        ) = None
 
         with self._repo.transaction():
             ws = self._repo.get_workspace(user_id, workspace_id)
@@ -382,37 +422,74 @@ class CommandBus:
                 else:
                     # Pure computation BEFORE mutating approval status or creating checkpoint
                     new_state, data = self._dispatch_command(ws, pending.envelope)
-                    new_state, data = self._run_compiler_if_configured(
-                        ws=ws,
-                        new_state=new_state,
-                        data=data,
-                        envelope=pending.envelope,
-                    )
-
                     approved_record = pending.model_copy(update={"status": "approved"})
-                    self._repo.update_pending_approval(user_id, approved_record)
-
-                    result = self._commit_allowed(
-                        user_id=user_id,
-                        ws=ws,
-                        new_state=new_state,
-                        data=data,
-                        envelope=pending.envelope,
-                        verdict=recheck,
-                        approval_id=approval_id,
-                        events_to_emit=events_to_emit,
-                    )
-                    events_to_emit.append(
-                        (
-                            workspace_id,
-                            "APPROVAL_RESOLVED",
-                            {
-                                "approval_id": approval_id,
-                                "approved": True,
-                                "checkpoint_id": result.checkpoint_id,
-                            },
+                    if self._is_live_compile(pending.envelope):
+                        req = self._build_compile_request(pending.envelope)
+                        # Atomically claim single-use approval BEFORE releasing lock for compile
+                        self._repo.update_pending_approval(user_id, approved_record)
+                        deferred_compile = (ws, pending, req, recheck, data)
+                    else:
+                        self._repo.update_pending_approval(user_id, approved_record)
+                        result = self._commit_allowed(
+                            user_id=user_id,
+                            ws=ws,
+                            new_state=new_state,
+                            data=data,
+                            envelope=pending.envelope,
+                            verdict=recheck,
+                            approval_id=approval_id,
+                            events_to_emit=events_to_emit,
                         )
+                        events_to_emit.append(
+                            (
+                                workspace_id,
+                                "APPROVAL_RESOLVED",
+                                {
+                                    "approval_id": approval_id,
+                                    "approved": True,
+                                    "checkpoint_id": result.checkpoint_id,
+                                },
+                            )
+                        )
+
+        if deferred_compile is not None:
+            compile_ws, pending, req, recheck, base_data = deferred_compile
+            assert self._compiler is not None
+            compile_res = self._compiler.compile(compile_ws, req)
+            log_line = (
+                f"[{pending.envelope.command}] engine={req.engine.value} "
+                f"exit={compile_res.exit_code} success={compile_res.success}"
+            )
+            updated_data = dict(base_data)
+            updated_data["compile_result"] = compile_res.model_dump(mode="json")
+            updated_data["log"] = log_line
+            updated_data["status"] = "ok" if compile_res.success else "error"
+            with self._repo.transaction():
+                latest_ws = self._repo.get_workspace(user_id, workspace_id)
+                updated_ws = latest_ws.model_copy(
+                    update={"compiler_logs": [*latest_ws.compiler_logs, log_line]}
+                )
+                result = self._commit_allowed(
+                    user_id=user_id,
+                    ws=latest_ws,
+                    new_state=updated_ws,
+                    data=updated_data,
+                    envelope=pending.envelope,
+                    verdict=recheck,
+                    approval_id=approval_id,
+                    events_to_emit=events_to_emit,
+                )
+                events_to_emit.append(
+                    (
+                        workspace_id,
+                        "APPROVAL_RESOLVED",
+                        {
+                            "approval_id": approval_id,
+                            "approved": True,
+                            "checkpoint_id": result.checkpoint_id,
+                        },
                     )
+                )
 
         for ws_id, ev_type, ev_payload in events_to_emit:
             self._emit(ws_id, ev_type, ev_payload)
@@ -531,34 +608,6 @@ class CommandBus:
             data=data,
             state_delta=state_delta,
         )
-
-    def _run_compiler_if_configured(
-        self,
-        *,
-        ws: WorkspaceState,
-        new_state: WorkspaceState,
-        data: dict[str, Any],
-        envelope: CommandEnvelope,
-    ) -> tuple[WorkspaceState, dict[str, Any]]:
-        if self._compiler is None or envelope.command not in {
-            "compiler.build_partial",
-            "compiler.build_full",
-        }:
-            return new_state, data
-        req = self._build_compile_request(envelope)
-        compile_res = self._compiler.compile(ws, req)
-        log_line = (
-            f"[{envelope.command}] engine={req.engine.value} "
-            f"exit={compile_res.exit_code} success={compile_res.success}"
-        )
-        updated_ws = ws.model_copy(
-            update={"compiler_logs": [*ws.compiler_logs, log_line]}
-        )
-        updated_data = dict(data)
-        updated_data["compile_result"] = compile_res.model_dump(mode="json")
-        updated_data["log"] = log_line
-        updated_data["status"] = "ok" if compile_res.success else "error"
-        return updated_ws, updated_data
 
     def _build_compile_request(self, envelope: CommandEnvelope) -> CompileRequest:
         p = envelope.payload

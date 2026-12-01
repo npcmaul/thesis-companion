@@ -1,7 +1,9 @@
 # Thesis Companion (software/) - Sandboxed Multi-Engine Compiler Image
 # Runs strictly as unprivileged UID 10001 with --network=none and --read-only rootfs.
+# Pin BASE_IMAGE digest and supply verified upstream SHA-256 checksums via --build-arg at build time.
 
-FROM debian:bookworm-slim@sha256:74d56e3931e0d5a1dd51f8c5e2466c6a2a9e5f9c0f3c6f2f6d6c3e2b1d8e5f9a
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     XDG_CACHE_HOME=/tmp/.cache \
@@ -16,13 +18,15 @@ RUN apt-get update \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Pin Tectonic & Typst release archives with explicit SHA-256 verification before extraction
+# Require explicit verified SHA-256 checksums via --build-arg (fail-fast if omitted)
 ARG TECTONIC_VERSION=0.15.0
-ARG TECTONIC_SHA256=e9f0c9f9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9
+ARG TECTONIC_SHA256=""
 ARG TYPST_VERSION=0.13.1
-ARG TYPST_SHA256=a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4
+ARG TYPST_SHA256=""
 
-RUN curl -fsSL -o /tmp/tectonic.tar.gz "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40${TECTONIC_VERSION}/tectonic-${TECTONIC_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+RUN test -n "${TECTONIC_SHA256}" \
+    && test -n "${TYPST_SHA256}" \
+    && curl -fsSL -o /tmp/tectonic.tar.gz "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40${TECTONIC_VERSION}/tectonic-${TECTONIC_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
     && echo "${TECTONIC_SHA256}  /tmp/tectonic.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/tectonic.tar.gz -C /usr/local/bin \
     && rm -f /tmp/tectonic.tar.gz \

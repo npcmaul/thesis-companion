@@ -365,3 +365,108 @@ def test_m2_reserved_paths_do_not_corrupt_zip_or_compiler_staging() -> None:
     adapter = DockerSandboxedCompilerAdapter(runner=runner)
     res = adapter.compile(ws, CompileRequest(engine=CompilerEngine.TECTONIC))
     assert res.success is True
+
+
+# --- Audit Pass 2: Compiler lock release, UID 10001 rw mount, streaming cap, Dockerfile pins ---
+def test_audit2_compile_releases_db_lock_and_preserves_concurrent_edits(tmp_path: Path) -> None:
+    repo = SQLiteWorkspaceRepository(tmp_path / "concurrent_compile.db")
+    ws = repo.create_workspace(
+        owner_id="user_a",
+        title="Concurrent Compile",
+        permission_mode=PermissionMode.AUTO_PILOT,
+    )
+    bus = CommandBus(repo=repo)
+    bus.execute(
+        "user_a",
+        CommandEnvelope(
+            command_id="f_init",
+            workspace_id=ws.id,
+            actor="human",
+            session_id="s1",
+            declared_mode=PermissionMode.AUTO_PILOT,
+            declared_groups=[CapabilityGroup.FILES_WRITE],
+            command="fs.create",
+            payload={"path": "chapters/ch1.tex", "content": "v1"},
+            rationale="seed chapter",
+        ),
+    )
+
+    class _ConcurrentEditingRunner:
+        def __init__(self) -> None:
+            self.mounted_mode: int | None = None
+            self.parent_mode: int | None = None
+
+        def run(self, argv: list[str], *, timeout_seconds: int) -> tuple[int, str, str]:
+            v_idx = argv.index("-v")
+            host_dir = Path(argv[v_idx + 1].split(":", 1)[0])
+            self.mounted_mode = host_dir.stat().st_mode & 0o777
+            self.parent_mode = host_dir.parent.stat().st_mode & 0o777
+            # Mutate the SAME workspace while compile is in-flight: must NOT deadlock or be lost!
+            bus.execute(
+                "user_a",
+                CommandEnvelope(
+                    command_id="f_mid_compile",
+                    workspace_id=ws.id,
+                    actor="human",
+                    session_id="s2",
+                    declared_mode=PermissionMode.AUTO_PILOT,
+                    declared_groups=[CapabilityGroup.FILES_WRITE],
+                    command="fs.create",
+                    payload={"path": "chapters/ch2.tex", "content": "saved-during-compile"},
+                    rationale="concurrent edit during compile",
+                ),
+            )
+            (host_dir / "main.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            return 0, f"ok ({timeout_seconds}s)", ""
+
+    runner = _ConcurrentEditingRunner()
+    bus_with_compiler = CommandBus(
+        repo=repo,
+        compiler=DockerSandboxedCompilerAdapter(runner=runner),
+    )
+    res = bus_with_compiler.execute(
+        "user_a",
+        CommandEnvelope(
+            command_id="cmp_1",
+            workspace_id=ws.id,
+            actor="human",
+            session_id="s1",
+            declared_mode=PermissionMode.AUTO_PILOT,
+            declared_groups=[CapabilityGroup.COMPILER_RUN],
+            command="compiler.build_full",
+            payload={"engine": "tectonic"},
+            rationale="compile without holding SQLite write lock",
+        ),
+    )
+    assert res.decision.value == "executed"
+    assert runner.mounted_mode == 0o777
+    assert runner.parent_mode == 0o700
+    final_ws = repo.get_workspace("user_a", ws.id)
+    assert any(f.path == "chapters/ch2.tex" for f in final_ws.files.values())
+    assert len(final_ws.compiler_logs) == 1
+    repo.close()
+
+
+def test_audit2_literature_streaming_enforces_max_response_bytes_and_dockerfile_has_no_fake_hashes() -> None:
+    def oversized_stream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b'{"results": [' + b" " * 1024 + b"]}")
+
+    oa = OpenAlexAdapter(
+        client=httpx.Client(transport=httpx.MockTransport(oversized_stream)),
+        max_response_bytes=128,
+    )
+    with pytest.raises(UpstreamLiteratureError, match="exceeded size limit"):
+        oa.search_works("transformers")
+
+    zot = ZoteroV3Adapter(
+        client=httpx.Client(transport=httpx.MockTransport(oversized_stream)),
+        max_response_bytes=128,
+    )
+    with pytest.raises(UpstreamLiteratureError, match="exceeded size limit"):
+        zot.fetch_user_items(zotero_user_id="12345", api_key="secret_zot_key")
+
+    df = Path("docker/compiler/Dockerfile").read_text(encoding="utf-8")
+    assert "e9f0c9f9e9e9" not in df
+    assert "a1b2c3d4a1b2c3d4" not in df
+    assert 'test -n "${TECTONIC_SHA256}"' in df
+    assert 'test -n "${TYPST_SHA256}"' in df

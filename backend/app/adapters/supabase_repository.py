@@ -267,7 +267,12 @@ class SupabaseWorkspaceRepository:
         rows = self._request_json(
             "GET",
             "checkpoints",
-            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
+            params={
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
+                "select": "*",
+                "order": "created_at.asc",
+            },
         )
         return [Checkpoint.model_validate(r["snapshot_json"]) for r in rows]
 
@@ -380,7 +385,12 @@ class SupabaseWorkspaceRepository:
         rows = self._request_json(
             "GET",
             "pending_approvals",
-            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
+            params={
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
+                "select": "*",
+                "order": "created_at.asc",
+            },
         )
         return [PendingApproval.model_validate(r["approval_json"]) for r in rows]
 
@@ -411,6 +421,11 @@ class SupabaseWorkspaceRepository:
         rows = self._request_json(
             "GET",
             "permission_audit_logs",
-            params={"workspace_id": f"eq.{wid}", "owner_id": f"eq.{uid}", "select": "*"},
+            params={
+                "workspace_id": f"eq.{wid}",
+                "owner_id": f"eq.{uid}",
+                "select": "*",
+                "order": "created_at.asc",
+            },
         )
         return [AuditEntry.model_validate(r["audit_json"]) for r in rows]

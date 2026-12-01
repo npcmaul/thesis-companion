@@ -234,9 +234,12 @@ class DockerSandboxedCompilerAdapter:
         container_name = f"tc_cmp_{uuid4().hex[:12]}"
 
         with tempfile.TemporaryDirectory(prefix="tc_compile_") as tmp_dir:
-            stage_root = Path(tmp_dir).resolve()
-            # Ensure unprivileged container UID 10001 can read/write /work bind mount
-            stage_root.chmod(0o755)
+            tmp_parent = Path(tmp_dir).resolve()
+            # Keep parent private (0o700) to host user while giving container UID 10001 rw on /work
+            tmp_parent.chmod(0o700)
+            stage_root = tmp_parent / "work"
+            stage_root.mkdir(mode=0o777)
+            stage_root.chmod(0o777)
 
             staged_paths: set[str] = set()
             for file_obj in sorted(synced_ws.files.values(), key=lambda f: f.path):

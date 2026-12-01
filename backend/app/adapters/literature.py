@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -78,6 +79,38 @@ def _extract_year(raw: Any) -> int | None:
     return None
 
 
+def _fetch_json_bounded(
+    client: httpx.Client,
+    url: str,
+    *,
+    params: dict[str, str | int] | None = None,
+    headers: dict[str, str] | None = None,
+    max_bytes: int,
+    provider_name: str,
+) -> Any:
+    """Stream an HTTP GET response with a strict byte ceiling before JSON decoding."""
+    try:
+        with client.stream("GET", url, params=params, headers=headers) as resp:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise UpstreamLiteratureError(
+                        f"{provider_name} upstream response exceeded size limit."
+                    )
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except UpstreamLiteratureError:
+        raise
+    except httpx.HTTPError:
+        # Never chain httpx.HTTPError -> exc.request may contain secret headers
+        raise UpstreamLiteratureError(f"{provider_name} upstream request failed.") from None
+    except (UnicodeDecodeError, ValueError):
+        raise UpstreamLiteratureError(f"{provider_name} returned malformed JSON.") from None
+
+
 class OpenAlexAdapter:
     """Deterministic OpenAlex REST adapter mapping works into normalized LibraryItem records."""
 
@@ -106,18 +139,13 @@ class OpenAlexAdapter:
         if self._mailto:
             params["mailto"] = self._mailto
 
-        try:
-            resp = self._client.get(f"{self._base_url}/works", params=params)
-            if len(resp.content) > self._max_response_bytes:
-                raise UpstreamLiteratureError("OpenAlex upstream response exceeded size limit.")
-            resp.raise_for_status()
-            payload = resp.json()
-        except UpstreamLiteratureError:
-            raise
-        except httpx.HTTPError:
-            raise UpstreamLiteratureError("OpenAlex upstream request failed.") from None
-        except ValueError:
-            raise UpstreamLiteratureError("OpenAlex returned malformed JSON.") from None
+        payload = _fetch_json_bounded(
+            self._client,
+            f"{self._base_url}/works",
+            params=params,
+            max_bytes=self._max_response_bytes,
+            provider_name="OpenAlex",
+        )
 
         if not isinstance(payload, dict):
             return []
@@ -207,26 +235,17 @@ class ZoteroV3Adapter:
         if limit < 1 or limit > 100:
             raise ValueError("limit must be between 1 and 100.")
 
-        try:
-            resp = self._client.get(
-                f"{self._base_url}/users/{zotero_user_id}/items",
-                headers={
-                    "Zotero-API-Version": "3",
-                    "Zotero-API-Key": cleaned_key,
-                },
-                params={"limit": limit, "format": "json"},
-            )
-            if len(resp.content) > self._max_response_bytes:
-                raise UpstreamLiteratureError("Zotero upstream response exceeded size limit.")
-            resp.raise_for_status()
-            records = resp.json()
-        except UpstreamLiteratureError:
-            raise
-        except httpx.HTTPError:
-            # Never chain httpx.HTTPError -> exc.request contains Zotero-API-Key header
-            raise UpstreamLiteratureError("Zotero Web API v3 upstream request failed.") from None
-        except ValueError:
-            raise UpstreamLiteratureError("Zotero Web API v3 returned malformed JSON.") from None
+        records = _fetch_json_bounded(
+            self._client,
+            f"{self._base_url}/users/{zotero_user_id}/items",
+            headers={
+                "Zotero-API-Version": "3",
+                "Zotero-API-Key": cleaned_key,
+            },
+            params={"limit": limit, "format": "json"},
+            max_bytes=self._max_response_bytes,
+            provider_name="Zotero Web API v3",
+        )
 
         if not isinstance(records, list):
             return []
