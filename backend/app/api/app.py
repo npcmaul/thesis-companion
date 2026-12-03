@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import anyio
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -33,12 +34,15 @@ from backend.app.adapters.repository import (
 )
 from backend.app.domain.models import (
     AgUiEvent,
+    AuditEntry,
     CapabilityGroup,
+    Checkpoint,
     CitationStyle,
     CommandEnvelope,
     CommandResult,
     InvalidPathError,
     LibraryItem,
+    PendingApproval,
     PermissionMode,
     ResourceNotFoundError,
     WorkspaceState,
@@ -48,6 +52,7 @@ from backend.app.services.command_bus import (
     ApprovalStateError,
     CommandBus,
     ReadOnlyWorkspaceError,
+    compute_json_patch,
 )
 from backend.app.services.event_hub import EventHub
 from backend.app.services.zip_export import (
@@ -63,6 +68,10 @@ class CreateWorkspaceRequest(BaseModel):
     title: str
     permission_mode: PermissionMode = PermissionMode.APPROVE_EDITS
     citation_style: CitationStyle = CitationStyle.APA7
+
+
+class UpdatePermissionModeRequest(BaseModel):
+    permission_mode: PermissionMode
 
 
 class ResolveApprovalRequest(BaseModel):
@@ -140,6 +149,7 @@ def create_app(
     zotero: ZoteroV3Adapter | None = None,
     pdf_ingestion: PdfIngestionAdapter | None = None,
     compiler: CompilerAdapter | None = None,
+    cors_origins: list[str] | None = None,
 ) -> FastAPI:
     repository: WorkspaceRepository = repo or InMemoryWorkspaceRepository()
     openalex_adapter = openalex or OpenAlexAdapter()
@@ -155,7 +165,20 @@ def create_app(
     )
     mock_agent = DeterministicMockAgent(bus=bus, event_hub=event_hub, repo=repository)
 
-    app = FastAPI(title="Thesis Companion Deterministic Orchestrator", version="0.2.0")
+    app = FastAPI(title="Thesis Companion Deterministic Orchestrator", version="0.3.0")
+    allowed_origins = (
+        cors_origins
+        if cors_origins is not None
+        else ["http://127.0.0.1:5173", "http://localhost:5173"]
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=["Content-Type", "X-User-Id", "X-Zotero-API-Key"],
+        expose_headers=["Content-Disposition"],
+    )
 
     @app.exception_handler(TenantAccessError)
     async def _handle_tenant_error(_request: Request, exc: TenantAccessError) -> JSONResponse:
@@ -202,6 +225,10 @@ def create_app(
     async def _handle_value_error(_request: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
+    @app.get("/api/v1/workspaces", response_model=list[WorkspaceState])
+    def list_workspaces(user_id: UserIdDep) -> list[WorkspaceState]:
+        return repository.list_workspaces(user_id)
+
     @app.post("/api/v1/workspaces", response_model=WorkspaceState)
     def create_workspace(
         body: CreateWorkspaceRequest,
@@ -220,6 +247,59 @@ def create_app(
         user_id: UserIdDep,
     ) -> WorkspaceState:
         return repository.get_workspace(user_id, workspace_id)
+
+    @app.patch("/api/v1/workspaces/{workspace_id}/permission-mode", response_model=WorkspaceState)
+    def update_permission_mode(
+        workspace_id: str,
+        body: UpdatePermissionModeRequest,
+        user_id: UserIdDep,
+    ) -> WorkspaceState:
+        with repository.transaction():
+            ws = repository.get_workspace(user_id, workspace_id)
+            updated = ws.model_copy(update={"permission_mode": body.permission_mode})
+            saved = repository.save_workspace(user_id, updated)
+        patch = compute_json_patch(ws.model_dump(mode="json"), saved.model_dump(mode="json"))
+        if patch:
+            event_hub.publish(
+                workspace_id,
+                AgUiEvent(
+                    event_id=f"ev_{uuid4().hex[:12]}",
+                    workspace_id=workspace_id,
+                    event_type="STATE_DELTA",
+                    payload={"command_id": "permission_mode.set", "patch": patch},
+                ),
+            )
+        return saved
+
+    @app.get(
+        "/api/v1/workspaces/{workspace_id}/approvals",
+        response_model=list[PendingApproval],
+    )
+    def list_approvals(
+        workspace_id: str,
+        user_id: UserIdDep,
+    ) -> list[PendingApproval]:
+        return repository.list_pending_approvals(user_id, workspace_id)
+
+    @app.get(
+        "/api/v1/workspaces/{workspace_id}/checkpoints",
+        response_model=list[Checkpoint],
+    )
+    def list_checkpoints(
+        workspace_id: str,
+        user_id: UserIdDep,
+    ) -> list[Checkpoint]:
+        return repository.list_checkpoints(user_id, workspace_id)
+
+    @app.get(
+        "/api/v1/workspaces/{workspace_id}/audit",
+        response_model=list[AuditEntry],
+    )
+    def list_audit_logs(
+        workspace_id: str,
+        user_id: UserIdDep,
+    ) -> list[AuditEntry]:
+        return repository.list_audit_logs(user_id, workspace_id)
 
     @app.post("/api/v1/workspaces/{workspace_id}/commands", response_model=CommandResult)
     def execute_command(
