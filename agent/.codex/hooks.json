@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.config/agent-workflow/guards/policy-check.sh --harness codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.config/agent-workflow/guards/verify_gate.py --harness codex-stop",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

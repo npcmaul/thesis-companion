@@ -1,6 +1,6 @@
 # Thesis Companion — Software Subrepo (`software/`)
 
-> **Shared Product Memory (Read First):** Before planning or modifying architecture, read `../AGENTS.md` for Thesis Companion's shared product topology, boundaries with sibling subrepo `../agent/`, and operating constraints.
+> **Shared Product Memory (Read First):** Before planning or modifying architecture, read `../docs/PRODUCT_MEMORY.md` for Thesis Companion's shared product topology, boundaries with sibling subrepo `../agent/`, and operating constraints.
 
 ## 1. Subrepo Identity & Scope
 

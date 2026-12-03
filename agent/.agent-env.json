@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "domain": "agent",
+  "default_visual_artifact_editor": "lavish-axi",
+  "skill_priority": [
+    "lavish",
+    "lavish-workflow",
+    "agent-intent-intake",
+    "axi-tool-design",
+    "domain-modeling",
+    "writing-skills"
+  ],
+  "installed_tools": [
+    "lavish-axi",
+    "python3",
+    "pytest",
+    "mypy",
+    "hypothesis",
+    "ruff",
+    "sqlite3",
+    "agentsview"
+  ],
+  "installed_shims": [
+    "lavish-axi",
+    "lavish-lint"
+  ],
+  "installed_skills": [
+    "agent-intent-intake",
+    "axi-tool-design",
+    "domain-modeling",
+    "lavish",
+    "lavish-workflow",
+    "writing-skills"
+  ],
+  "forbidden_tools": [
+    "agent-browser"
+  ],
+  "forbidden_skills": [
+    "find-skills",
+    "caveman-compress",
+    "vercel-react-best-practices",
+    "vercel-composition-patterns",
+    "frontend-design",
+    "design-taste-frontend",
+    "web-design-guidelines"
+  ],
+  "permissions": {
+    "sandbox_default": "run-bwrap.sh",
+    "network_default": "none",
+    "memory_max": "4G"
+  },
+  "selected_ui_skill": null
+}
